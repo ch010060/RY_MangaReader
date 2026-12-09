@@ -44,7 +44,8 @@ const THUMB_GEN_SIDE: u32 = 256;
 const THUMB_CACHE_MAX: usize = 300;
 /// 縮圖磁碟快取最多 3 GiB。
 const THUMB_DISK_CACHE_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
-const THUMB_CACHE_MAGIC: &[u8; 8] = b"RYTHMB01";
+// Rebuild cached thumbnails that predate AVIF presentation transforms.
+const THUMB_CACHE_MAGIC: &[u8; 8] = b"RYTHMB02";
 const THUMB_CACHE_HEADER_BYTES: u64 = 16;
 const THUMB_CACHE_MAX_FILE_BYTES: u64 =
     THUMB_CACHE_HEADER_BYTES + (THUMB_GEN_SIDE as u64 * THUMB_GEN_SIDE as u64 * 4);
