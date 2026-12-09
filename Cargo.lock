@@ -1456,23 +1456,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
-name = "libaom-sys"
-version = "0.18.1+libaom.3.15.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fb571e6ba72de3f95bf11a86724aecb2e21a7aa396a205c84e65fb7ac1c842b"
-dependencies = [
- "cmake",
-]
-
-[[package]]
 name = "libavif-sys"
 version = "0.18.0+libavif.1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3147ece4edd43fce03ab0b2f465a9c3f852c90adfa205aea4125315e8fb564f"
 dependencies = [
  "cmake",
- "libaom-sys",
  "libc",
+ "libdav1d-sys",
 ]
 
 [[package]]
@@ -1480,6 +1471,15 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libdav1d-sys"
+version = "0.8.0+libdav1d.1.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "211ef0bb9eac3751f92300d9b0d94b4d337f8a7a27ea88c1064cf8967a1addef"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "libloading"

@@ -101,8 +101,8 @@ as declared by their package manifests.
 
 ### BSD-2-Clause
 
-- libaom-sys 0.18.1+libaom.3.15.3 builds AOMedia's libaom 3.15.3.
 - libavif-sys 0.18.0+libavif.1.4.2 builds AOMedia's libavif 1.4.2.
+- libdav1d-sys 0.8.0+libdav1d.1.5.4 builds VideoLAN's dav1d 1.5.4.
 - Include the applicable upstream license and patent notices when distributing these native libraries.
 
 ### BSD-2-Clause OR Apache-2.0 OR MIT

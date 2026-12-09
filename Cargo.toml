@@ -16,7 +16,7 @@ eframe = { version = "=0.29.1", default-features = false, features = [
     "glow",
 ] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "ico"] }
-libavif-sys = { version = "0.18", default-features = false, features = ["codec-aom"] }
+libavif-sys = { version = "0.18", default-features = false, features = ["codec-dav1d"] }
 hayro = "0.9"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 rfd = "0.18.0"
