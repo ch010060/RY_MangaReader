@@ -99,6 +99,12 @@ as declared by their package manifests.
 - cexpr 0.6.0
 - rustc-hash 1.1.0
 
+### BSD-2-Clause
+
+- libaom-sys 0.18.1+libaom.3.15.3 builds AOMedia's libaom 3.15.3.
+- libavif-sys 0.18.0+libavif.1.4.2 builds AOMedia's libavif 1.4.2.
+- Include the applicable upstream license and patent notices when distributing these native libraries.
+
 ### BSD-2-Clause OR Apache-2.0 OR MIT
 
 - zerocopy 0.8.66

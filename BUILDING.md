@@ -12,6 +12,8 @@
 
 需求：Visual Studio Build Tools（使用 C++ 的桌面開發）、LLVM（libclang）、CMake、Git、vcpkg（本文以 `C:\vcpkg-ffmpeg7` 為例）。
 
+AVIF 解碼器由 Cargo 使用 CMake 編譯並靜態連結 libavif 與 libaom。建置前讓 `nasm.exe` 與 `perl.exe` 可從目前的 `PATH` 找到。可使用 vcpkg 為 FFmpeg 下載的 NASM 與 Git for Windows 附帶的 Perl。
+
 使用 overlay port 中鎖定的 FFmpeg 7.1.5；不要從其他 triplet 或安裝中的其他 FFmpeg 版本混用函式庫、設定或建置記錄：
 
 ```powershell

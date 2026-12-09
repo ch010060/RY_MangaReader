@@ -18,9 +18,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod avif;
 mod reader_layout;
 
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp"];
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "avif"];
 const VIDEO_EXTS: &[&str] = &[
     "webm", "flv", "mpg", "mpeg", "mkv", "avi", "wmv", "rmvb", "mp4", "mov",
 ];
@@ -207,8 +208,11 @@ fn discard_stream_limited<R: Read + ?Sized>(
     }
 }
 
-/// 自動判斷格式（JPG / PNG / GIF / BMP / WebP）並解碼，同時限制圖片尺寸與記憶體用量
+/// 自動判斷圖片格式並解碼，同時限制圖片尺寸與記憶體用量。
 fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    if avif::is_avif(bytes) {
+        return avif::decode(bytes);
+    }
     // 先只讀圖片檔頭取得尺寸，太大的圖片不進入解碼
     let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -6602,8 +6606,8 @@ impl eframe::App for App {
                     tr(self.state.language, "漫畫 / 圖片 / 影片"),
                     &[
                         "zip", "cbz", "rar", "cbr", "7z", "cb7", "jpg", "jpeg", "png", "gif",
-                        "bmp", "webp", "pdf", "webm", "flv", "mpg", "mpeg", "mkv", "avi", "wmv",
-                        "rmvb", "mp4", "mov",
+                        "bmp", "webp", "avif", "pdf", "webm", "flv", "mpg", "mpeg", "mkv", "avi",
+                        "wmv", "rmvb", "mp4", "mov",
                     ],
                 )
                 .pick_file()
