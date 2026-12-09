@@ -7,7 +7,7 @@ RY MangaReader supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (
 
 ## Features
 
-- Supports JPG, PNG, GIF, BMP, and WebP images.
+- Supports JPG, PNG, GIF, BMP, WebP, and still AVIF images.
 - Supports PDF reading with page-by-page rendering and thumbnail previews.
 - Supports video formats including WebM, FLV, MPG/MPEG, MKV, AVI, WMV, RMVB, MP4, and MOV, using FFmpeg for decoding.
 - Supports folders and ZIP / CBZ, RAR / CBR, and 7z / CB7 archives.

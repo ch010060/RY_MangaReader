@@ -9,7 +9,7 @@ It supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (LGPL build) 
 
 ## 功能特色
 
-- 支援 JPG、PNG、GIF、BMP、WebP 圖片。
+- 支援 JPG、PNG、GIF、BMP、WebP 與靜態 AVIF 圖片。
 - 支援 PDF 閱讀，逐頁繪製並提供縮圖預覽。
 - 支援 WebM、FLV、MPG/MPEG、MKV、AVI、WMV、RMVB、MP4、MOV 等影片格式（使用 FFmpeg 解碼）。
 - 支援資料夾、ZIP / CBZ、RAR / CBR、7z / CB7。

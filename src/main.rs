@@ -18,9 +18,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod avif;
 mod reader_layout;
 
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp"];
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "avif"];
 const VIDEO_EXTS: &[&str] = &[
     "webm", "flv", "mpg", "mpeg", "mkv", "avi", "wmv", "rmvb", "mp4", "mov",
 ];
@@ -43,12 +44,17 @@ const THUMB_GEN_SIDE: u32 = 256;
 const THUMB_CACHE_MAX: usize = 300;
 /// 縮圖磁碟快取最多 3 GiB。
 const THUMB_DISK_CACHE_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
-const THUMB_CACHE_MAGIC: &[u8; 8] = b"RYTHMB01";
+// Rebuild cached thumbnails that predate AVIF presentation transforms.
+const THUMB_CACHE_MAGIC: &[u8; 8] = b"RYTHMB02";
 const THUMB_CACHE_HEADER_BYTES: u64 = 16;
 const THUMB_CACHE_MAX_FILE_BYTES: u64 =
     THUMB_CACHE_HEADER_BYTES + (THUMB_GEN_SIDE as u64 * THUMB_GEN_SIDE as u64 * 4);
+/// 大圖與壓縮檔仍由兩個通用縮圖工作執行緒處理。
+const THUMB_GENERAL_WORKERS: usize = 2;
+const THUMB_WORKER_CAP: usize = 16;
+const PARALLEL_THUMB_PIXELS: u64 = 4_000_000;
+const PARALLEL_THUMB_BYTES: u64 = 8 << 20;
 /// 限制同時解碼數，避免多張高解析度頁面同時解碼造成記憶體尖峰。
-const THUMB_WORKERS: usize = 2;
 const PAGE_DECODE_WORKERS: usize = 2;
 /// 安全上限：避免惡意或損毀的壓縮檔 / 圖片耗盡記憶體或硬碟
 const MAX_ENTRY_BYTES: u64 = 256 << 20; // 單一圖片檔（壓縮檔內解壓縮後）最多 256 MiB
@@ -207,15 +213,22 @@ fn discard_stream_limited<R: Read + ?Sized>(
     }
 }
 
-/// 自動判斷格式（JPG / PNG / GIF / BMP / WebP）並解碼，同時限制圖片尺寸與記憶體用量
+/// 自動判斷圖片格式並解碼，同時限制圖片尺寸與記憶體用量。
 fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    decode_dynamic_with_limit(bytes, MAX_DECODE_PIXELS)
+}
+
+fn decode_dynamic_with_limit(bytes: &[u8], max_pixels: u64) -> Result<image::DynamicImage, String> {
+    if avif::is_avif(bytes) {
+        return avif::decode(bytes, max_pixels);
+    }
     // 先只讀圖片檔頭取得尺寸，太大的圖片不進入解碼
     let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .into_dimensions()
         .map_err(|e| e.to_string())?;
-    if (w as u64) * (h as u64) > MAX_DECODE_PIXELS {
+    if (w as u64) * (h as u64) > max_pixels {
         return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -224,7 +237,7 @@ fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC.min(max_pixels * 16));
     reader.limits(limits);
     reader.decode().map_err(|e| e.to_string())
 }
@@ -1676,17 +1689,25 @@ impl<T> JobQueue<T> {
     }
 
     /// 放入工作；超過 cap 時丟掉最舊的並回傳，讓呼叫端知道哪些沒被處理
-    fn push(&self, job: T, cap: usize) -> Vec<T> {
+    fn push(&self, jobs: impl IntoIterator<Item = T>, cap: usize) -> Vec<T> {
         let mut dropped = Vec::new();
         if let Ok(mut g) = self.items.lock() {
-            g.push(job);
+            g.extend(jobs);
             if g.len() > cap {
                 let extra = g.len() - cap;
                 dropped = g.drain(..extra).collect();
             }
         }
-        self.wake.notify_one();
+        self.wake.notify_all();
         dropped
+    }
+
+    fn retry(&self, job: T) {
+        if let Ok(mut g) = self.items.lock() {
+            // 放回已取出的工作，保留捲動後新加入的縮圖優先權。
+            g.insert(0, job);
+            self.wake.notify_all();
+        }
     }
 
     fn clear(&self) {
@@ -1696,11 +1717,11 @@ impl<T> JobQueue<T> {
     }
 
     /// 取出最新的一個工作；沒有的話就等
-    fn pop(&self) -> Option<T> {
+    fn pop(&self, accept: impl Fn(&T) -> bool) -> Option<T> {
         let mut g = self.items.lock().ok()?;
         loop {
-            if let Some(job) = g.pop() {
-                return Some(job);
+            if let Some(index) = g.iter().rposition(&accept) {
+                return Some(g.remove(index));
             }
             g = self.wake.wait(g).ok()?;
         }
@@ -1734,6 +1755,7 @@ fn first_image_in_dir(dir: &Path) -> Option<PathBuf> {
 struct ThumbJob {
     path: PathBuf,
     gen: u64,
+    parallel: bool,
 }
 
 struct ThumbResult {
@@ -2073,13 +2095,7 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
         .ok()?;
         let rgba: Vec<u8> = page.pixels.iter().flat_map(|p| p.to_array()).collect();
         let image = image::RgbaImage::from_raw(page.size[0] as u32, page.size[1] as u32, rgba)?;
-        let thumb =
-            image::DynamicImage::ImageRgba8(image).thumbnail(THUMB_GEN_SIDE, THUMB_GEN_SIDE);
-        let rgba = thumb.into_rgba8();
-        return Some(egui::ColorImage::from_rgba_unmultiplied(
-            [rgba.width() as usize, rgba.height() as usize],
-            rgba.as_raw(),
-        ));
+        return Some(thumbnail_color(image::DynamicImage::ImageRgba8(image)));
     }
     let bytes = if path.is_dir() {
         // 資料夾：用裡面第一張圖當縮圖
@@ -2101,14 +2117,22 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
             None => return None,
         }
     };
-    let img = decode_dynamic(&bytes).ok()?;
-    let img = img.thumbnail(THUMB_GEN_SIDE, THUMB_GEN_SIDE);
-    let rgba = img.into_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        size,
+    decode_dynamic(&bytes).ok().map(thumbnail_color)
+}
+
+fn make_small_thumb(path: &Path) -> Option<egui::ColorImage> {
+    let bytes = read_file_limited_to(path, PARALLEL_THUMB_BYTES).ok()?;
+    decode_dynamic_with_limit(&bytes, PARALLEL_THUMB_PIXELS)
+        .ok()
+        .map(thumbnail_color)
+}
+
+fn thumbnail_color(img: image::DynamicImage) -> egui::ColorImage {
+    let rgba = img.thumbnail(THUMB_GEN_SIDE, THUMB_GEN_SIDE).into_rgba8();
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
-    ))
+    )
 }
 
 /// 用 FFmpeg 解出影片第一個畫格作為預覽縮圖；損毀或不支援的影片只顯示通用圖示。
@@ -2176,17 +2200,19 @@ fn spawn_thumb_workers(
     ctx: egui::Context,
     gen: Arc<AtomicU64>,
     disk_cache: ThumbnailDiskCache,
+    workers: usize,
 ) -> (Arc<JobQueue<ThumbJob>>, Receiver<ThumbResult>) {
     let queue: Arc<JobQueue<ThumbJob>> = Arc::new(JobQueue::new());
     let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
-    for _ in 0..THUMB_WORKERS {
+    for index in 0..workers {
+        let limited = index >= THUMB_GENERAL_WORKERS;
         let queue = queue.clone();
         let res_tx = res_tx.clone();
         let ctx = ctx.clone();
         let gen = gen.clone();
         let disk_cache = disk_cache.clone();
         std::thread::spawn(move || loop {
-            let Some(job) = queue.pop() else {
+            let Some(job) = queue.pop(|job| !limited || job.parallel) else {
                 return;
             };
             if job.gen != gen.load(SeqCst) {
@@ -2196,7 +2222,11 @@ fn spawn_thumb_workers(
             let cache_generation = disk_cache.generation.load(SeqCst);
             let image = std::panic::catch_unwind(|| {
                 disk_cache.load(&job.path).or_else(|| {
-                    let image = make_thumb(&job.path);
+                    let image = if limited {
+                        make_small_thumb(&job.path)
+                    } else {
+                        make_thumb(&job.path)
+                    };
                     if let Some(image) = &image {
                         disk_cache.save(&job.path, image, cache_generation);
                     }
@@ -2204,6 +2234,15 @@ fn spawn_thumb_workers(
                 })
             })
             .unwrap_or(None);
+            if limited && image.is_none() {
+                if job.gen == gen.load(SeqCst) {
+                    queue.retry(ThumbJob {
+                        parallel: false,
+                        ..job
+                    });
+                }
+                continue;
+            }
             let sent = res_tx.send(ThumbResult {
                 path: job.path,
                 gen: job.gen,
@@ -2216,6 +2255,43 @@ fn spawn_thumb_workers(
         });
     }
     (queue, res_rx)
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn limited_workers_leave_other_jobs_and_retries_to_general_workers() {
+        let queue = JobQueue::new();
+        assert!(queue
+            .push([("small", true), ("archive", false)], 3)
+            .is_empty());
+        let (job, _) = queue.pop(|(_, parallel)| *parallel).unwrap();
+        assert_eq!(job, "small");
+        queue.retry((job, false));
+        queue.push([("new", true)], 3);
+        assert_eq!(queue.pop(|(_, parallel)| *parallel), Some(("new", true)));
+        assert_eq!(queue.pop(|_| true), Some(("archive", false)));
+        assert_eq!(queue.pop(|_| true), Some(("small", false)));
+    }
+
+    #[test]
+    fn small_thumbnails_match_and_oversized_images_use_general_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.avif");
+        std::fs::write(&small, include_bytes!("../tests/fixtures/transparent.avif")).unwrap();
+        assert_eq!(make_small_thumb(&small), make_thumb(&small));
+        assert!(make_small_thumb(&small).is_some());
+
+        let large = dir.path().join("large.png");
+        image::RgbImage::from_pixel(4096, 1024, image::Rgb([0, 100, 200]))
+            .save(&large)
+            .unwrap();
+        assert!(large.metadata().unwrap().len() < PARALLEL_THUMB_BYTES);
+        assert!(make_small_thumb(&large).is_none());
+        assert_eq!(make_thumb(&large).unwrap().size, [256, 64]);
+    }
 }
 
 // ───────────────────────── 資料夾樹 ─────────────────────────
@@ -3616,8 +3692,14 @@ impl App {
         };
         let thumb_gen = Arc::new(AtomicU64::new(0));
         let thumbnail_disk_cache = ThumbnailDiskCache::new();
-        let (job_queue, res_rx) =
-            spawn_thumb_workers(ctx.clone(), thumb_gen.clone(), thumbnail_disk_cache.clone());
+        let workers = std::thread::available_parallelism()
+            .map_or(THUMB_GENERAL_WORKERS, |n| n.get().min(THUMB_WORKER_CAP));
+        let (job_queue, res_rx) = spawn_thumb_workers(
+            ctx.clone(),
+            thumb_gen.clone(),
+            thumbnail_disk_cache.clone(),
+            workers,
+        );
         let page_gen = Arc::new(AtomicU64::new(0));
         let view_page = Arc::new(AtomicUsize::new(0));
         let (page_tx, page_rx) =
@@ -4811,6 +4893,7 @@ impl App {
                             new_jobs.push(ThumbJob {
                                 path: path.clone(),
                                 gen: self.thumb_gen.load(SeqCst),
+                                parallel: self.entries[idx].kind == EntryKind::Image,
                             });
                         }
                         visible.push(path.clone());
@@ -4939,8 +5022,11 @@ impl App {
         restore_ui_style(ui, previous_style);
 
         // 這一幀新要求的縮圖：越靠近畫面左上角的越先處理（佇列後進先出，所以倒著放入）
-        for job in new_jobs.into_iter().rev() {
-            for dropped in self.job_queue.push(job, THUMB_QUEUE_MAX) {
+        if !new_jobs.is_empty() {
+            for dropped in self
+                .job_queue
+                .push(new_jobs.into_iter().rev(), THUMB_QUEUE_MAX)
+            {
                 // 等太久被丟掉的，下次看到時再重新要求
                 self.thumbs.remove(&dropped.path);
             }
@@ -6602,8 +6688,8 @@ impl eframe::App for App {
                     tr(self.state.language, "漫畫 / 圖片 / 影片"),
                     &[
                         "zip", "cbz", "rar", "cbr", "7z", "cb7", "jpg", "jpeg", "png", "gif",
-                        "bmp", "webp", "pdf", "webm", "flv", "mpg", "mpeg", "mkv", "avi", "wmv",
-                        "rmvb", "mp4", "mov",
+                        "bmp", "webp", "avif", "pdf", "webm", "flv", "mpg", "mpeg", "mkv", "avi",
+                        "wmv", "rmvb", "mp4", "mov",
                     ],
                 )
                 .pick_file()

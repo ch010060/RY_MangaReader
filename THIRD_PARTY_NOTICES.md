@@ -99,6 +99,12 @@ as declared by their package manifests.
 - cexpr 0.6.0
 - rustc-hash 1.1.0
 
+### BSD-2-Clause
+
+- libavif-sys 0.18.0+libavif.1.4.2 builds AOMedia's libavif 1.4.2.
+- libdav1d-sys 0.8.0+libdav1d.1.5.4 builds VideoLAN's dav1d 1.5.4.
+- Include the applicable upstream license and patent notices when distributing these native libraries.
+
 ### BSD-2-Clause OR Apache-2.0 OR MIT
 
 - zerocopy 0.8.66
