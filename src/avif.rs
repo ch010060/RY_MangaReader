@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use crate::{MAX_DECODE_ALLOC, MAX_DECODE_PIXELS, MAX_DECODE_SIDE};
+use crate::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE};
 use libavif_sys as avif;
 use std::ptr::NonNull;
 
@@ -24,7 +24,7 @@ impl Drop for Decoder {
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<image::DynamicImage, String> {
     // SAFETY: The decoder guard owns the C allocation and its decoded image. The
     // input outlives the decoder, and RGB conversion borrows a sized Rust buffer.
     unsafe {
@@ -34,7 +34,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
         );
         let ptr = decoder.0.as_ptr();
         (*ptr).imageDimensionLimit = MAX_DECODE_SIDE;
-        (*ptr).imageSizeLimit = MAX_DECODE_PIXELS as u32;
+        (*ptr).imageSizeLimit = max_pixels as u32;
         (*ptr).imageCountLimit = 1;
         (*ptr).ignoreExif = 1;
         (*ptr).ignoreXMP = 1;
@@ -59,7 +59,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
         if pixel_count == 0
             || width > MAX_DECODE_SIDE
             || height > MAX_DECODE_SIDE
-            || pixel_count > MAX_DECODE_PIXELS
+            || pixel_count > max_pixels
             || pixel_count > MAX_DECODE_ALLOC / 4
         {
             return Err(format!("AVIF 圖片尺寸過大（{width}×{height}），已略過"));
