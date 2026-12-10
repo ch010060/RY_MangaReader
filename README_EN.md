@@ -193,11 +193,24 @@ This software is a standalone, offline application. All operations are performed
 
 For complete build instructions, see `BUILDING.md`.
 
+### macOS (arm64)
+
+- Requirements: Xcode Command Line Tools, Rust, and the Homebrew packages `cmake`, `meson`, `ninja`, `nasm`, and `pkgconf`.
+- FFmpeg 7.1.5 is compiled from the source bundle in `release/` as a static LGPL build. As on Windows, GPL, nonfree, and version3 components are disabled.
+- Difference from Windows: hardware decoding (VideoToolbox) is not enabled yet.
+- Build and package: `./package-macos-arm64.sh`, which produces `dist/macos/RY_MangaReader.app`.
+
+See the macOS section of `BUILDING.md` for details.
+
 ## Distribution
 
 FFmpeg and SDL2 are statically linked. The Windows x64 executable still requires the Microsoft Visual C++ Redistributable (for example, `VCRUNTIME140.dll`).
 
 When redistributing the application, include the applicable license files and third-party notices. See the [License](#license) section and `THIRD_PARTY_NOTICES.md`.
+
+### macOS
+
+The `.app` depends only on macOS system frameworks; no Homebrew packages are needed to run it. It is ad-hoc signed and not notarized, so on another Mac, open it the first time with right-click → **Open**.
 
 ## License
 
