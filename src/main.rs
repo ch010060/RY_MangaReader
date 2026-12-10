@@ -49,11 +49,6 @@ const THUMB_CACHE_MAGIC: &[u8; 8] = b"RYTHMB02";
 const THUMB_CACHE_HEADER_BYTES: u64 = 16;
 const THUMB_CACHE_MAX_FILE_BYTES: u64 =
     THUMB_CACHE_HEADER_BYTES + (THUMB_GEN_SIDE as u64 * THUMB_GEN_SIDE as u64 * 4);
-/// 大圖與壓縮檔仍由兩個通用縮圖工作執行緒處理。
-const THUMB_GENERAL_WORKERS: usize = 2;
-const THUMB_WORKER_CAP: usize = 16;
-const PARALLEL_THUMB_PIXELS: u64 = 4_000_000;
-const PARALLEL_THUMB_BYTES: u64 = 8 << 20;
 /// 限制同時解碼數，避免多張高解析度頁面同時解碼造成記憶體尖峰。
 const PAGE_DECODE_WORKERS: usize = 2;
 /// 安全上限：避免惡意或損毀的壓縮檔 / 圖片耗盡記憶體或硬碟
@@ -215,12 +210,8 @@ fn discard_stream_limited<R: Read + ?Sized>(
 
 /// 自動判斷圖片格式並解碼，同時限制圖片尺寸與記憶體用量。
 fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
-    decode_dynamic_with_limit(bytes, MAX_DECODE_PIXELS)
-}
-
-fn decode_dynamic_with_limit(bytes: &[u8], max_pixels: u64) -> Result<image::DynamicImage, String> {
     if avif::is_avif(bytes) {
-        return avif::decode(bytes, max_pixels);
+        return avif::decode(bytes, MAX_DECODE_PIXELS);
     }
     // 先只讀圖片檔頭取得尺寸，太大的圖片不進入解碼
     let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -228,7 +219,7 @@ fn decode_dynamic_with_limit(bytes: &[u8], max_pixels: u64) -> Result<image::Dyn
         .map_err(|e| e.to_string())?
         .into_dimensions()
         .map_err(|e| e.to_string())?;
-    if (w as u64) * (h as u64) > max_pixels {
+    if (w as u64) * (h as u64) > MAX_DECODE_PIXELS {
         return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -237,7 +228,7 @@ fn decode_dynamic_with_limit(bytes: &[u8], max_pixels: u64) -> Result<image::Dyn
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC.min(max_pixels * 16));
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
     reader.decode().map_err(|e| e.to_string())
 }
@@ -1678,15 +1669,36 @@ struct ThumbQueueState {
     items: Vec<ThumbJob>,
     window: std::ops::Range<usize>,
     generation: u64,
+    running: usize,
+    worker_limit: usize,
 }
 
-#[derive(Default)]
+impl ThumbQueueState {
+    fn take(&mut self) -> Option<ThumbJob> {
+        if self.running >= self.worker_limit || self.items.is_empty() {
+            return None;
+        }
+        self.running += 1;
+        Some(self.items.remove(0))
+    }
+}
+
 struct ThumbQueue {
     state: Mutex<ThumbQueueState>,
     wake: std::sync::Condvar,
 }
 
 impl ThumbQueue {
+    fn new(worker_limit: usize) -> Self {
+        Self {
+            state: Mutex::new(ThumbQueueState {
+                worker_limit,
+                ..Default::default()
+            }),
+            wake: std::sync::Condvar::new(),
+        }
+    }
+
     /// 可見區之後緊接預載範圍，兩者共用同一個檔案排序順序。
     fn schedule(
         &self,
@@ -1714,40 +1726,34 @@ impl ThumbQueue {
         dropped
     }
 
-    fn retry(&self, job: &ThumbJob) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        if state.generation != job.gen || !state.window.contains(&job.index) {
-            return false;
+    fn set_worker_limit(&self, limit: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.worker_limit = limit;
+            self.wake.notify_all();
         }
-        let position = state
-            .items
-            .partition_point(|queued| queued.index < job.index);
-        state.items.insert(
-            position,
-            ThumbJob {
-                parallel: false,
-                ..job.clone()
-            },
-        );
-        self.wake.notify_all();
-        true
     }
 
     fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
-            *state = ThumbQueueState::default();
+            state.items.clear();
+            state.window = 0..0;
         }
     }
 
-    fn pop(&self, accept: impl Fn(&ThumbJob) -> bool) -> Option<ThumbJob> {
+    fn pop(&self) -> Option<ThumbJob> {
         let mut state = self.state.lock().ok()?;
         loop {
-            if let Some(index) = state.items.iter().position(&accept) {
-                return Some(state.items.remove(index));
+            if let Some(job) = state.take() {
+                return Some(job);
             }
             state = self.wake.wait(state).ok()?;
+        }
+    }
+
+    fn finish(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.running -= 1;
+            self.wake.notify_one();
         }
     }
 }
@@ -1776,19 +1782,16 @@ fn first_image_in_dir(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-#[derive(Clone)]
 struct ThumbJob {
     path: PathBuf,
     gen: u64,
     index: usize,
-    parallel: bool,
 }
 
 struct ThumbResult {
     path: PathBuf,
     gen: u64,
     image: Option<egui::ColorImage>,
-    cancelled: bool,
 }
 
 enum Thumb {
@@ -2147,13 +2150,6 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
     decode_dynamic(&bytes).ok().map(thumbnail_color)
 }
 
-fn make_small_thumb(path: &Path) -> Option<egui::ColorImage> {
-    let bytes = read_file_limited_to(path, PARALLEL_THUMB_BYTES).ok()?;
-    decode_dynamic_with_limit(&bytes, PARALLEL_THUMB_PIXELS)
-        .ok()
-        .map(thumbnail_color)
-}
-
 fn thumbnail_color(img: image::DynamicImage) -> egui::ColorImage {
     let rgba = img.thumbnail(THUMB_GEN_SIDE, THUMB_GEN_SIDE).into_rgba8();
     egui::ColorImage::from_rgba_unmultiplied(
@@ -2227,33 +2223,30 @@ fn spawn_thumb_workers(
     ctx: egui::Context,
     gen: Arc<AtomicU64>,
     disk_cache: ThumbnailDiskCache,
-    workers: usize,
+    worker_capacity: usize,
+    worker_limit: usize,
 ) -> (Arc<ThumbQueue>, Receiver<ThumbResult>) {
-    let queue = Arc::new(ThumbQueue::default());
+    let queue = Arc::new(ThumbQueue::new(worker_limit));
     let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
-    for index in 0..workers {
-        let limited = index >= THUMB_GENERAL_WORKERS;
+    for _ in 0..worker_capacity {
         let queue = queue.clone();
         let res_tx = res_tx.clone();
         let ctx = ctx.clone();
         let gen = gen.clone();
         let disk_cache = disk_cache.clone();
         std::thread::spawn(move || loop {
-            let Some(job) = queue.pop(|job| !limited || job.parallel) else {
+            let Some(job) = queue.pop() else {
                 return;
             };
             if job.gen != gen.load(SeqCst) {
+                queue.finish();
                 continue; // 使用者已經切到別的資料夾，這個工作作廢
             }
             // 損毀的檔案造成 panic 時，只放棄這一張縮圖，不讓背景執行緒死掉
             let cache_generation = disk_cache.generation.load(SeqCst);
             let image = std::panic::catch_unwind(|| {
                 disk_cache.load(&job.path).or_else(|| {
-                    let image = if limited {
-                        make_small_thumb(&job.path)
-                    } else {
-                        make_thumb(&job.path)
-                    };
+                    let image = make_thumb(&job.path);
                     if let Some(image) = &image {
                         disk_cache.save(&job.path, image, cache_generation);
                     }
@@ -2261,15 +2254,11 @@ fn spawn_thumb_workers(
                 })
             })
             .unwrap_or(None);
-            let cancelled = limited && image.is_none();
-            if cancelled && queue.retry(&job) {
-                continue;
-            }
+            queue.finish();
             let sent = res_tx.send(ThumbResult {
                 path: job.path,
                 gen: job.gen,
                 image,
-                cancelled,
             });
             if sent.is_err() {
                 return;
@@ -2284,71 +2273,87 @@ fn spawn_thumb_workers(
 mod thumbnail_tests {
     use super::*;
 
-    fn job(index: usize, parallel: bool) -> ThumbJob {
+    fn job(index: usize) -> ThumbJob {
         ThumbJob {
             path: PathBuf::from(index.to_string()),
             gen: 1,
             index,
-            parallel,
         }
     }
 
     #[test]
-    fn large_thumbnail_retry_stays_ahead_of_later_files() {
-        let queue = ThumbQueue::default();
-        queue.schedule(1, 1..4, vec![job(1, true), job(2, true), job(3, false)]);
-        let first = queue.pop(|job| job.parallel).unwrap();
-        assert_eq!(first.index, 1);
-
-        assert!(queue.retry(&first));
-
-        let next = queue.pop(|_| true).unwrap();
-        assert_eq!(next.index, 1);
-        assert!(!next.parallel);
+    fn every_enabled_worker_takes_the_first_item_regardless_of_format() {
+        let queue = ThumbQueue::new(3);
+        let mut jobs: Vec<_> = (0..3).rev().map(job).collect();
+        jobs[2].path = PathBuf::from("large.png");
+        jobs[1].path = PathBuf::from("archive.cbz");
+        queue.schedule(1, 0..3, jobs);
+        let mut state = queue.state.lock().unwrap();
+        for index in 0..3 {
+            assert_eq!(state.take().unwrap().index, index);
+        }
     }
 
     #[test]
-    fn limited_workers_leave_other_jobs_and_retries_to_general_workers() {
-        let queue = ThumbQueue::default();
-        queue.schedule(1, 0..3, vec![job(0, false), job(1, true), job(2, true)]);
-        let small = queue.pop(|job| job.parallel).unwrap();
-        assert_eq!(small.index, 1);
-        assert!(queue.retry(&small));
-        assert_eq!(queue.pop(|job| job.parallel).unwrap().index, 2);
-        assert_eq!(queue.pop(|_| true).unwrap().index, 0);
-        assert_eq!(queue.pop(|_| true).unwrap().index, 1);
+    fn lowering_worker_limit_waits_for_in_flight_jobs_even_after_clear() {
+        let queue = ThumbQueue::new(2);
+        queue.schedule(1, 0..4, (0..4).map(job).collect());
+        assert_eq!(queue.pop().unwrap().index, 0);
+        assert_eq!(queue.pop().unwrap().index, 1);
+        assert!(queue.state.lock().unwrap().take().is_none());
+
+        queue.set_worker_limit(1);
+        queue.clear();
+        queue.schedule(1, 0..4, vec![job(2), job(3)]);
+        queue.finish();
+        assert!(queue.state.lock().unwrap().take().is_none());
+        queue.finish();
+        assert_eq!(queue.state.lock().unwrap().take().unwrap().index, 2);
+        assert!(queue.state.lock().unwrap().take().is_none());
+        queue.set_worker_limit(2);
+        assert_eq!(queue.state.lock().unwrap().take().unwrap().index, 3);
+    }
+
+    #[test]
+    fn worker_preference_defaults_to_full_speed_and_persists_manual_choice() {
+        assert_eq!(
+            State::from_text("dir\t/books\n").thumbnail_worker_count(32),
+            32
+        );
+        assert_eq!(
+            State::from_text("thumbnail_workers\t0\n").thumbnail_worker_count(32),
+            32
+        );
+        let state = State::from_text("thumbnail_workers\t12\n");
+        let saved = State::from_text(&state.to_text());
+        assert_eq!(saved.thumbnail_worker_count(8), 8);
+        assert_eq!(saved.thumbnail_worker_count(32), 12);
     }
 
     #[test]
     fn scrolling_drops_old_work_and_keeps_later_files_in_order() {
-        let queue = ThumbQueue::default();
-        queue.schedule(1, 0..4, (0..4).map(|index| job(index, true)).collect());
-        let in_flight = queue.pop(|_| true).unwrap();
+        let queue = ThumbQueue::new(1);
+        queue.schedule(1, 0..4, (0..4).map(job).collect());
+        assert_eq!(queue.pop().unwrap().index, 0);
 
-        let dropped = queue.schedule(1, 2..6, vec![job(4, true), job(5, true)]);
+        let dropped = queue.schedule(1, 2..6, vec![job(4), job(5)]);
 
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].index, 1);
-        assert!(!queue.retry(&in_flight));
+        queue.finish();
         for index in 2..6 {
-            assert_eq!(queue.pop(|_| true).unwrap().index, index);
+            assert_eq!(queue.pop().unwrap().index, index);
+            queue.finish();
         }
     }
 
     #[test]
-    fn small_thumbnails_match_and_oversized_images_use_general_workers() {
+    fn large_images_can_generate_thumbnails() {
         let dir = tempfile::tempdir().unwrap();
-        let small = dir.path().join("small.avif");
-        std::fs::write(&small, include_bytes!("../tests/fixtures/transparent.avif")).unwrap();
-        assert_eq!(make_small_thumb(&small), make_thumb(&small));
-        assert!(make_small_thumb(&small).is_some());
-
         let large = dir.path().join("large.png");
         image::RgbImage::from_pixel(4096, 1024, image::Rgb([0, 100, 200]))
             .save(&large)
             .unwrap();
-        assert!(large.metadata().unwrap().len() < PARALLEL_THUMB_BYTES);
-        assert!(make_small_thumb(&large).is_none());
         assert_eq!(make_thumb(&large).unwrap().size, [256, 64]);
     }
 }
@@ -2799,6 +2804,15 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::Japanese, "載入中…") => "読み込み中…",
         (Language::SimplifiedChinese, "縮圖大小") => "缩略图大小",
         (Language::English, "縮圖大小") => "Thumbnail Size",
+        (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
+        (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
+        (Language::Japanese, "縮圖工作執行緒") => "サムネイルの処理スレッド数",
+        (Language::SimplifiedChinese, "自動（全速）") => "自动（全速）",
+        (Language::English, "自動（全速）") => "Auto (Full Speed)",
+        (Language::Japanese, "自動（全速）") => "自動（全速）",
+        (Language::SimplifiedChinese, "自訂執行緒數") => "自定义线程数",
+        (Language::English, "自訂執行緒數") => "Custom Worker Count",
+        (Language::Japanese, "自訂執行緒數") => "スレッド数を指定",
         (Language::Japanese, "縮圖大小") => "サムネイルサイズ",
         (Language::SimplifiedChinese, "這個資料夾裡沒有支援的圖片或壓縮檔") => {
             "此文件夹中没有受支持的图片或压缩文件"
@@ -3314,6 +3328,7 @@ struct State {
     sort_key: Option<SortKey>,
     sort_asc: Option<bool>,
     show_sidebar: Option<bool>,
+    thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
     tree_expanded: HashSet<String>,
     language: Language,
@@ -3388,18 +3403,24 @@ impl State {
     }
 
     fn load() -> State {
-        let mut st = State::default();
-        let Some(path) = state_path() else { return st };
+        let Some(path) = state_path() else {
+            return Self::default();
+        };
         // 設定檔正常只有幾 KB；超過 4 MiB 視為損毀，直接忽略，避免被塞爆記憶體
         if std::fs::metadata(&path)
             .map(|m| m.len() > 4 << 20)
             .unwrap_or(false)
         {
-            return st;
+            return Self::default();
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
-            return st;
+            return Self::default();
         };
+        Self::from_text(&text)
+    }
+
+    fn from_text(text: &str) -> Self {
+        let mut st = Self::default();
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('\t') {
                 match k {
@@ -3426,6 +3447,7 @@ impl State {
                     }
                     "sort_asc" => st.sort_asc = v.parse().ok(),
                     "show_sidebar" => st.show_sidebar = v.parse().ok(),
+                    "thumbnail_workers" => st.thumbnail_workers = v.parse().ok().filter(|&n| n > 0),
                     "tree_height" => {
                         st.tree_height = v.parse::<f32>().ok().filter(|n| n.is_finite())
                     }
@@ -3455,8 +3477,20 @@ impl State {
         st
     }
 
+    fn thumbnail_worker_count(&self, capacity: usize) -> usize {
+        self.thumbnail_workers
+            .unwrap_or(capacity)
+            .clamp(1, capacity)
+    }
+
     fn save(&self) {
         let Some(path) = state_path() else { return };
+        if let Err(error) = write_state_atomically(&path, self.to_text().as_bytes()) {
+            eprintln!("[settings] failed to save {}: {error}", path.display());
+        }
+    }
+
+    fn to_text(&self) -> String {
         let mut out = String::new();
         if let Some(d) = &self.last_dir {
             out.push_str(&format!("dir\t{d}\n"));
@@ -3493,6 +3527,9 @@ impl State {
         if let Some(v) = self.show_sidebar {
             out.push_str(&format!("show_sidebar\t{v}\n"));
         }
+        if let Some(v) = self.thumbnail_workers {
+            out.push_str(&format!("thumbnail_workers\t{v}\n"));
+        }
         if let Some(v) = self.tree_height.filter(|n| n.is_finite()) {
             out.push_str(&format!("tree_height\t{v}\n"));
         }
@@ -3508,9 +3545,7 @@ impl State {
         for (path, page) in &self.pos {
             out.push_str(&format!("{page}\t{path}\n"));
         }
-        if let Err(error) = write_state_atomically(&path, out.as_bytes()) {
-            eprintln!("[settings] failed to save {}: {error}", path.display());
-        }
+        out
     }
 }
 
@@ -3619,6 +3654,7 @@ struct App {
     thumbs: HashMap<PathBuf, Thumb>,
     thumb_gen: Arc<AtomicU64>,
     job_queue: Arc<ThumbQueue>,
+    thumb_worker_capacity: usize,
     res_rx: Receiver<ThumbResult>,
     selected_thumb: Option<usize>,
     search_query: String,
@@ -3753,13 +3789,13 @@ impl App {
         };
         let thumb_gen = Arc::new(AtomicU64::new(0));
         let thumbnail_disk_cache = ThumbnailDiskCache::new();
-        let workers = std::thread::available_parallelism()
-            .map_or(THUMB_GENERAL_WORKERS, |n| n.get().min(THUMB_WORKER_CAP));
+        let thumb_worker_capacity = std::thread::available_parallelism().map_or(2, |n| n.get());
         let (job_queue, res_rx) = spawn_thumb_workers(
             ctx.clone(),
             thumb_gen.clone(),
             thumbnail_disk_cache.clone(),
-            workers,
+            thumb_worker_capacity,
+            state.thumbnail_worker_count(thumb_worker_capacity),
         );
         let page_gen = Arc::new(AtomicU64::new(0));
         let view_page = Arc::new(AtomicUsize::new(0));
@@ -3812,6 +3848,7 @@ impl App {
             thumbs: HashMap::new(),
             thumb_gen,
             job_queue,
+            thumb_worker_capacity,
             res_rx,
             selected_thumb: None,
             search_query: String::new(),
@@ -4406,10 +4443,6 @@ impl App {
                     if res.gen != cur {
                         continue;
                     }
-                    if res.cancelled {
-                        self.thumbs.remove(&res.path);
-                        continue;
-                    }
                     let thumb = match res.image {
                         Some(img) => Thumb::Ready(ctx.load_texture(
                             format!("thumb:{}", res.path.display()),
@@ -4896,7 +4929,6 @@ impl App {
                 path: entry.path.clone(),
                 gen,
                 index,
-                parallel: entry.kind == EntryKind::Image,
             });
         }
 
@@ -6139,6 +6171,35 @@ impl eframe::App for App {
                         ui.radio_value(&mut self.fit, Fit::Width, tr(lang, "符合寬度  (2)"));
                         ui.radio_value(&mut self.fit, Fit::Original, tr(lang, "原始大小  (3)"));
                         ui.separator();
+                        ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
+                            let previous = self.state.thumbnail_workers;
+                            let capacity = self.thumb_worker_capacity;
+                            if ui
+                                .selectable_label(
+                                    previous.is_none(),
+                                    format!("{}  ({capacity})", tr(lang, "自動（全速）")),
+                                )
+                                .clicked()
+                            {
+                                self.state.thumbnail_workers = None;
+                            }
+                            let mut count = self.state.thumbnail_worker_count(capacity);
+                            if ui
+                                .add_enabled(
+                                    capacity > 1,
+                                    egui::Slider::new(&mut count, 1..=capacity)
+                                        .text(tr(lang, "自訂執行緒數")),
+                                )
+                                .changed()
+                            {
+                                self.state.thumbnail_workers = Some(count);
+                            }
+                            if self.state.thumbnail_workers != previous {
+                                self.job_queue
+                                    .set_worker_limit(self.state.thumbnail_worker_count(capacity));
+                                self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                        });
                         if ui.button(tr(lang, "全螢幕  (F11)")).clicked() {
                             toggle_fullscreen = true;
                             ui.close_menu();
