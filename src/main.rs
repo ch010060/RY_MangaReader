@@ -2428,6 +2428,28 @@ impl TreeNode {
             children: None,
         }
     }
+
+    fn prune_recycled(nodes: &mut Vec<Self>, name: &std::ffi::OsStr) {
+        nodes.retain_mut(|node| {
+            // The same folder can appear under a drive and under a shortcut root.
+            if node
+                .path
+                .file_name()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+                && path_is_missing(&node.path)
+            {
+                return false;
+            }
+            if let Some(children) = &mut node.children {
+                Self::prune_recycled(children, name);
+            }
+            true
+        });
+    }
+}
+
+fn path_is_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(windows)]
@@ -2455,6 +2477,38 @@ fn load_subdirs(dir: &Path) -> Vec<TreeNode> {
         .unwrap_or_default();
     v.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     v
+}
+
+#[cfg(test)]
+#[test]
+fn recycled_folder_disappears_from_cached_tree_roots() {
+    let fixture = tempfile::tempdir().unwrap();
+    let library = fixture.path().join("library");
+    let recycled = library.join("01-book");
+    let next = library.join("02-book");
+    let same_name = next.join("01-book");
+    std::fs::create_dir_all(&recycled).unwrap();
+    std::fs::create_dir_all(&same_name).unwrap();
+
+    let mut roots = Vec::new();
+    for label in ["drive", "shortcut"] {
+        let mut root = TreeNode::new(label.to_owned(), library.clone());
+        let mut children = load_subdirs(&library);
+        children[1].children = Some(load_subdirs(&next));
+        assert_eq!(children[0].path, recycled);
+        root.children = Some(children);
+        roots.push(root);
+    }
+    std::fs::rename(&recycled, fixture.path().join("moved")).unwrap();
+
+    TreeNode::prune_recycled(&mut roots, recycled.file_name().unwrap());
+
+    for root in roots {
+        let children = root.children.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].path, next);
+        assert_eq!(children[0].children.as_ref().unwrap()[0].path, same_name);
+    }
 }
 
 fn tree_roots() -> Vec<TreeNode> {
@@ -5369,7 +5423,14 @@ impl App {
                         self.state.read_works.remove(&path);
                         self.validated_read.remove(&path);
                         self.state.save();
-                        self.refresh();
+                        if let Some(name) = path.file_name() {
+                            TreeNode::prune_recycled(&mut self.tree_roots, name);
+                        }
+                        if self.browse_dir.as_deref().is_some_and(path_is_missing) {
+                            self.go_up_dir();
+                        } else {
+                            self.refresh();
+                        }
                         let message = tr(self.state.language, "已移到回收桶");
                         self.notice = Some((message.to_owned(), Instant::now()));
                     }
