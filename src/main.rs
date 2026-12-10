@@ -20,6 +20,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod avif;
 mod reader_layout;
+mod work_completion;
+
+use work_completion::{
+    decode_mark, encode_mark, work_key, FinishAction, ReadingRound, WorkSnapshot,
+};
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "avif"];
 const VIDEO_EXTS: &[&str] = &[
@@ -846,6 +851,7 @@ enum Book {
     Extracted {
         files: Vec<PathBuf>,
         names: Vec<String>,
+        single_file: bool,
         /// 暫存資料夾（隨機名稱）；這個值被丟棄時會自動刪除整個資料夾
         _dir: tempfile::TempDir,
     },
@@ -1374,7 +1380,7 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Book, String> {
+    fn finish(&mut self, single_file: bool) -> Result<Book, String> {
         if self.items.is_empty() {
             return Err("這個壓縮檔裡沒有支援的圖片".to_string());
         }
@@ -1388,6 +1394,7 @@ impl<'a> Extractor<'a> {
         Ok(Book::Extracted {
             files,
             names,
+            single_file,
             _dir: dir,
         })
     }
@@ -1415,6 +1422,7 @@ fn extract_archive(
     cancel: Option<&AtomicBool>,
 ) -> Result<Book, String> {
     let mut ex = Extractor::new(progress, cancel)?;
+    let mut single_file = true;
     match kind {
         ArcKind::SevenZ => {
             let mut reader = open_7z(path)?;
@@ -1458,6 +1466,7 @@ fn extract_archive(
             let mut archive = unrar::Archive::new(path)
                 .open_for_processing()
                 .map_err(|e| format!("無法讀取 RAR：{e}"))?;
+            single_file = archive.volume_info() == unrar::VolumeInfo::None;
             let mut entry_count = 0usize;
             loop {
                 if ex.cancelled() {
@@ -1496,10 +1505,30 @@ fn extract_archive(
         }
         ArcKind::Zip => return Err("內部錯誤：ZIP 不需要解壓縮到暫存".to_string()),
     }
-    ex.finish()
+    ex.finish(single_file)
 }
 
 impl Book {
+    fn can_finish_previous_work(&self, path: &Path, has_snapshot: bool) -> bool {
+        match self {
+            Book::Folder { .. } => {
+                has_snapshot
+                    || std::fs::read_dir(path).is_ok_and(|entries| {
+                        entries.into_iter().all(|entry| {
+                            entry
+                                .and_then(|entry| std::fs::metadata(entry.path()))
+                                .is_ok_and(|meta| !meta.is_dir())
+                        })
+                    })
+            }
+            Book::Zip {
+                skipped_entries, ..
+            } => *skipped_entries == 0,
+            Book::Extracted { single_file, .. } => *single_file,
+            Book::Pdf { .. } => false,
+        }
+    }
+
     /// 回傳 (書, 實際開啟的路徑, 起始頁)。
     /// 如果使用者打開的是單張圖片，會改開它所在的資料夾並跳到那一張。
     fn open(path: &Path, spec: SortSpec) -> Result<(Book, PathBuf, Option<usize>), String> {
@@ -1802,12 +1831,14 @@ struct ThumbJob {
     path: PathBuf,
     gen: u64,
     index: usize,
+    read_mark: Option<(PathBuf, u64, EntryKind)>,
 }
 
 struct ThumbResult {
     path: PathBuf,
     gen: u64,
     image: Option<egui::ColorImage>,
+    read_mark: Option<(PathBuf, u64, bool)>,
 }
 
 enum Thumb {
@@ -2271,10 +2302,16 @@ fn spawn_thumb_workers(
             })
             .unwrap_or(None);
             queue.finish();
+            let read_mark = job.read_mark.map(|(key, stamp, kind)| {
+                let matches = WorkSnapshot::capture(&key, kind, false)
+                    .is_some_and(|work| work.stamp() == stamp);
+                (key, stamp, matches)
+            });
             let sent = res_tx.send(ThumbResult {
                 path: job.path,
                 gen: job.gen,
                 image,
+                read_mark,
             });
             if sent.is_err() {
                 return;
@@ -2294,6 +2331,7 @@ mod thumbnail_tests {
             path: PathBuf::from(index.to_string()),
             gen: 1,
             index,
+            read_mark: None,
         }
     }
 
@@ -2771,6 +2809,30 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "滑鼠翻頁按鍵") => "鼠标翻页按键",
         (Language::English, "滑鼠翻頁按鍵") => "Mouse page buttons",
         (Language::Japanese, "滑鼠翻頁按鍵") => "マウスのページ送りボタン",
+        (Language::SimplifiedChinese, "讀完換作品時") => "读完切换作品时",
+        (Language::English, "讀完換作品時") => "After finishing a work",
+        (Language::Japanese, "讀完換作品時") => "読了して次の作品へ進むとき",
+        (Language::SimplifiedChinese, "無動作") => "无操作",
+        (Language::English, "無動作") => "Do nothing",
+        (Language::Japanese, "無動作") => "何もしない",
+        (Language::SimplifiedChinese, "標記已讀") => "标记已读",
+        (Language::English, "標記已讀") => "Mark as read",
+        (Language::Japanese, "標記已讀") => "既読にする",
+        (Language::SimplifiedChinese, "移到回收桶") => "移到回收站",
+        (Language::English, "移到回收桶") => "Move to Trash",
+        (Language::Japanese, "移到回收桶") => "ゴミ箱に移動",
+        (Language::SimplifiedChinese, "已讀") => "已读",
+        (Language::English, "已讀") => "Read",
+        (Language::Japanese, "已讀") => "既読",
+        (Language::SimplifiedChinese, "取消已讀") => "取消已读",
+        (Language::English, "取消已讀") => "Mark as unread",
+        (Language::Japanese, "取消已讀") => "未読に戻す",
+        (Language::SimplifiedChinese, "已移到回收桶") => "已移到回收站",
+        (Language::English, "已移到回收桶") => "Moved to Trash",
+        (Language::Japanese, "已移到回收桶") => "ゴミ箱に移動しました",
+        (Language::SimplifiedChinese, "無法移到回收桶") => "无法移到回收站",
+        (Language::English, "無法移到回收桶") => "Could not move to Trash",
+        (Language::Japanese, "無法移到回收桶") => "ゴミ箱に移動できませんでした",
         (Language::SimplifiedChinese, "左鍵上一頁、右鍵下一頁") => {
             "左键上一页、右键下一页"
         }
@@ -3364,6 +3426,8 @@ fn localize_message(language: Language, message: &str) -> String {
 struct State {
     last_dir: Option<String>,
     pos: HashMap<String, usize>,
+    finish_action: FinishAction,
+    read_works: HashMap<PathBuf, u64>,
     spread: Option<bool>,
     rtl: Option<bool>,
     mouse_left_button_next: bool,
@@ -3441,6 +3505,7 @@ fn write_state_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 impl State {
     fn clear_reading_history(&mut self) {
         self.pos.clear();
+        self.read_works.clear();
         self.last_dir = None;
         self.tree_expanded.clear();
         self.save();
@@ -3469,6 +3534,12 @@ impl State {
             if let Some((k, v)) = line.split_once('\t') {
                 match k {
                     "dir" => st.last_dir = Some(v.to_string()),
+                    "finish_action" => st.finish_action = FinishAction::parse(v),
+                    "read_work" => {
+                        if let Some((path, stamp)) = decode_mark(v) {
+                            st.read_works.insert(path, stamp);
+                        }
+                    }
                     "spread" => st.spread = v.parse().ok(),
                     "rtl" => st.rtl = v.parse().ok(),
                     "mouse_left_button_next" => {
@@ -3543,6 +3614,12 @@ impl State {
 
     fn to_text(&self) -> String {
         let mut out = String::new();
+        out.push_str(&format!("finish_action\t{}\n", self.finish_action.as_str()));
+        for (path, &stamp) in &self.read_works {
+            if let Some(value) = encode_mark(path, stamp) {
+                out.push_str(&format!("read_work\t{value}\n"));
+            }
+        }
         if let Some(d) = &self.last_dir {
             out.push_str(&format!("dir\t{d}\n"));
         }
@@ -3852,6 +3929,7 @@ struct Loading {
     count: usize,
     cancel: Arc<AtomicBool>,
     finished: bool,
+    source: Option<WorkSnapshot>,
 }
 
 impl Drop for Loading {
@@ -3870,10 +3948,19 @@ impl Drop for Loading {
     }
 }
 
+struct PendingFinish {
+    action: FinishAction,
+    source: WorkSnapshot,
+    destination: PathBuf,
+}
+
 struct App {
     // 閱讀
     book: Option<Book>,
     book_path: Option<PathBuf>,
+    reading_round: ReadingRound,
+    pending_finish: Option<PendingFinish>,
+    recycle_result: Option<Receiver<(PathBuf, Result<(), String>)>>,
     /// Folder media order includes both images and videos; videos split image spreads.
     folder_media: Vec<FileEntry>,
     folder_media_pos: Option<usize>,
@@ -3901,6 +3988,7 @@ struct App {
     sort: SortSpec,
     tree_roots: Vec<TreeNode>,
     thumbs: HashMap<PathBuf, Thumb>,
+    validated_read: HashSet<PathBuf>,
     thumb_gen: Arc<AtomicU64>,
     job_queue: Arc<ThumbQueue>,
     thumb_worker_capacity: usize,
@@ -3940,7 +4028,7 @@ struct App {
     page_rx: Receiver<PageResult>,
     page_gen: Arc<AtomicU64>,
     view_page: Arc<AtomicUsize>,
-    last_view: Vec<(egui::TextureHandle, Option<egui::Vec2>)>,
+    last_view: Vec<(usize, egui::TextureHandle, Option<egui::Vec2>)>,
     // 獨立影片播放器；不放進 Book，避免沿用圖片翻頁與動畫控制。
     video_player: Option<egui_video::Player>,
     audio_device: Option<egui_video::AudioDevice>,
@@ -4071,6 +4159,9 @@ impl App {
         let mut app = App {
             book: None,
             book_path: None,
+            reading_round: ReadingRound::default(),
+            pending_finish: None,
+            recycle_result: None,
             folder_media: Vec::new(),
             folder_media_pos: None,
             page: 0,
@@ -4095,6 +4186,7 @@ impl App {
             sort,
             tree_roots: tree_roots(),
             thumbs: HashMap::new(),
+            validated_read: HashSet::new(),
             thumb_gen,
             job_queue,
             thumb_worker_capacity,
@@ -4258,7 +4350,7 @@ impl App {
                                 _ => None,
                             }
                             .unwrap_or(0);
-                            self.install_book(book, effective, Some(image_index));
+                            self.install_book(book, effective, Some(image_index), None);
                         }
                         Err(error) => self.status = error,
                     }
@@ -4339,6 +4431,7 @@ impl App {
         self.thumb_gen.fetch_add(1, SeqCst);
         self.job_queue.clear();
         self.thumbs.clear();
+        self.validated_read.clear();
         self.selected_thumb = None;
         self.entries = scan_dir(&dir);
         sort_entries(&mut self.entries, self.sort);
@@ -4354,6 +4447,8 @@ impl App {
     }
 
     fn close_book(&mut self) {
+        self.reading_round = ReadingRound::default();
+        self.pending_finish = None;
         self.stop_playback();
         // [video-safety] 內部出過錯的播放器，停止與釋放時也可能再出錯，所以都包起來
         if let Some(player) = self.video_player.as_mut() {
@@ -4452,6 +4547,14 @@ impl App {
         {
             let cur = files.get(self.page).cloned();
             if let Ok(new_files) = list_images(&dir, self.sort) {
+                if *files != new_files {
+                    let source = self
+                        .reading_round
+                        .source
+                        .take()
+                        .filter(|work| work.matches_folder_pages(&new_files));
+                    self.reading_round = ReadingRound::new(source, new_files.len());
+                }
                 let pos = cur
                     .and_then(|c| new_files.iter().position(|f| f == &c))
                     .unwrap_or(0);
@@ -4470,6 +4573,7 @@ impl App {
     // ── 開啟 ──
 
     fn open_path(&mut self, path: PathBuf) {
+        self.cancel_pending_finish();
         self.nav_start = None;
         self.open_path_inner(path);
     }
@@ -4499,8 +4603,9 @@ impl App {
             }
         }
         self.loading = None;
+        let source = self.archive_snapshot(&path);
         match Book::open(&path, self.sort) {
-            Ok((book, effective, start)) => self.install_book(book, effective, start),
+            Ok((book, effective, start)) => self.install_book(book, effective, start, source),
             Err(e) => {
                 self.nav_start = None;
                 self.status = e;
@@ -4509,6 +4614,7 @@ impl App {
     }
 
     fn start_extract(&mut self, path: PathBuf, kind: ArcKind) {
+        let source = self.archive_snapshot(&path);
         let (tx, rx) = mpsc::channel();
         let worker_path = path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4529,6 +4635,7 @@ impl App {
             count: 0,
             cancel,
             finished: false,
+            source,
         });
         self.status.clear();
     }
@@ -4553,7 +4660,7 @@ impl App {
                 pdf_file_name(&path),
                 cache_lookup_started.elapsed().as_millis()
             );
-            self.install_book(Book::Pdf { pdf, page_count }, path, None);
+            self.install_book(Book::Pdf { pdf, page_count }, path, None, None);
             return;
         }
         pdf_debug!(
@@ -4581,11 +4688,26 @@ impl App {
             count: 0,
             cancel,
             finished: false,
+            source: None,
         });
         self.status.clear();
     }
 
-    fn install_book(&mut self, book: Book, effective: PathBuf, start: Option<usize>) {
+    fn archive_snapshot(&self, path: &Path) -> Option<WorkSnapshot> {
+        let action = self.state.finish_action;
+        if action == FinishAction::None || detect_archive(path).is_none() {
+            return None;
+        }
+        WorkSnapshot::capture(path, EntryKind::Archive, action == FinishAction::Recycle)
+    }
+
+    fn install_book(
+        &mut self,
+        book: Book,
+        effective: PathBuf,
+        start: Option<usize>,
+        archive_source: Option<WorkSnapshot>,
+    ) {
         let len = book.len();
         let skipped_entries = match &book {
             Book::Zip {
@@ -4594,6 +4716,25 @@ impl App {
             _ => 0,
         };
         let key = effective.to_string_lossy().to_string();
+        let action = self.state.finish_action;
+        let source = match &book {
+            Book::Folder { files } if action != FinishAction::None => WorkSnapshot::capture(
+                &effective,
+                EntryKind::Folder,
+                action == FinishAction::Recycle,
+            )
+            .filter(|work| work.matches_folder_pages(files)),
+            Book::Zip {
+                skipped_entries: 0, ..
+            }
+            | Book::Extracted {
+                single_file: true, ..
+            } => archive_source,
+            _ => None,
+        };
+        if action != FinishAction::None && (source.is_some() || skipped_entries > 0) {
+            self.state.pos.remove(&key);
+        }
         let page = match self.nav_start.take() {
             Some(NavStart::First) => 0,
             None => start
@@ -4610,6 +4751,14 @@ impl App {
                 .unwrap_or_else(|| PathBuf::from("."))
         };
         self.reset_pages();
+        self.last_view.clear();
+        self.reading_round = ReadingRound::new(source, len);
+        if self.pending_finish.as_ref().is_some_and(|pending| {
+            pending.destination != effective
+                || !book.can_finish_previous_work(&effective, self.reading_round.source.is_some())
+        }) {
+            self.pending_finish = None;
+        }
         self.folder_media.clear();
         self.folder_media_pos = None;
         if let Some(Book::Folder { .. }) = Some(&book) {
@@ -4665,10 +4814,12 @@ impl App {
         match finished {
             Some(r) => {
                 l.finished = true;
+                let source = l.source.take();
                 self.loading = None;
                 match r {
-                    Ok((book, path)) => self.install_book(book, path, None),
+                    Ok((book, path)) => self.install_book(book, path, None, source),
                     Err(e) => {
+                        self.cancel_pending_finish();
                         self.nav_start = None;
                         self.status = e;
                     }
@@ -4692,6 +4843,15 @@ impl App {
                     if res.gen != cur {
                         continue;
                     }
+                    if let Some((key, stamp, matches)) = res.read_mark {
+                        if self.state.read_works.get(&key) == Some(&stamp) {
+                            if matches {
+                                self.validated_read.insert(key);
+                            } else {
+                                self.validated_read.remove(&key);
+                            }
+                        }
+                    }
                     let thumb = match res.image {
                         Some(img) => Thumb::Ready(ctx.load_texture(
                             format!("thumb:{}", res.path.display()),
@@ -4712,7 +4872,11 @@ impl App {
             Some(p) => p.to_string_lossy().to_string(),
             None => return,
         };
-        self.state.pos.insert(key, self.page);
+        if self.reading_round.is_tracking() {
+            self.state.pos.remove(&key);
+        } else {
+            self.state.pos.insert(key, self.page);
+        }
         self.saved_page = self.page;
         // 停止翻頁約 1 秒後才真的寫檔（結束程式時會立刻寫）
         self.save_due = Some(Instant::now() + Duration::from_millis(1000));
@@ -4892,7 +5056,7 @@ impl App {
         pages
     }
 
-    fn go_next(&mut self, ctx: &egui::Context) {
+    fn go_next(&mut self, ctx: &egui::Context, manual: bool) {
         if let (Some(Book::Folder { files }), Some(dir)) = (&self.book, self.book_path.clone()) {
             let files = files.clone();
             let current = files.get(self.page).cloned();
@@ -4931,7 +5095,7 @@ impl App {
         if self.page + n < self.book_len() {
             self.page += n;
         } else {
-            self.switch_book(true);
+            self.switch_book(true, manual);
         }
     }
 
@@ -4982,14 +5146,14 @@ impl App {
                         }
                         return;
                     }
-                    self.switch_book(false);
+                    self.switch_book(false, true);
                     return;
                 }
             }
         }
         let p = self.page;
         if p == 0 {
-            self.switch_book(false);
+            self.switch_book(false, true);
             return;
         }
         if !self.spread {
@@ -5058,7 +5222,7 @@ impl App {
 
     /// 讀完一本再按下一頁 → 開下一本（從第一頁）；
     /// 在第一頁按上一頁 → 開上一本（同樣從第一頁）。空書會自動跳過。
-    fn switch_book(&mut self, forward: bool) {
+    fn switch_book(&mut self, forward: bool, manual: bool) {
         // 避免按住按鍵時連續跳過好幾本
         if let Some(t) = self.last_switch {
             if t.elapsed() < Duration::from_millis(500) {
@@ -5066,6 +5230,7 @@ impl App {
             }
         }
         self.last_switch = Some(Instant::now());
+        self.cancel_pending_finish();
 
         let Some(cur) = self.book_path.clone() else {
             return;
@@ -5080,6 +5245,7 @@ impl App {
             list[..pos].iter().rev().cloned().collect()
         };
         let start = NavStart::First;
+        let mut finish = forward && manual && self.reading_round.finished(self.page);
 
         for cand in candidates {
             if cand
@@ -5102,16 +5268,21 @@ impl App {
             if let Some(kind) = detect_archive(&cand) {
                 if kind != ArcKind::Zip {
                     // RAR / 7z 要在背景解壓縮，完成後才會切換
+                    self.arm_finish(finish, cand.clone());
                     self.nav_start = Some(start);
                     self.start_extract(cand, kind);
                     return;
                 }
             }
+            let source = self.archive_snapshot(&cand);
             if let Ok((book, effective, _)) = Book::open(&cand, self.sort) {
+                self.arm_finish(finish, effective.clone());
                 self.nav_start = Some(start);
-                self.install_book(book, effective, None);
+                self.loading = None;
+                self.install_book(book, effective, None, source);
                 return;
             }
+            finish = false;
         }
 
         let msg = if forward {
@@ -5120,6 +5291,121 @@ impl App {
             "已經是第一個，沒有上一個檔案 / 資料夾了"
         };
         self.notice = Some((msg.to_string(), Instant::now()));
+    }
+
+    fn arm_finish(&mut self, finish: bool, destination: PathBuf) {
+        if finish {
+            self.pending_finish = self
+                .reading_round
+                .source
+                .take()
+                .map(|source| PendingFinish {
+                    action: self.state.finish_action,
+                    source,
+                    destination,
+                });
+        }
+    }
+
+    fn cancel_pending_finish(&mut self) {
+        if let Some(pending) = self.pending_finish.take() {
+            if self.book_path.as_deref().and_then(work_key).as_ref() == Some(&pending.source.path) {
+                self.reading_round.source = Some(pending.source);
+            }
+        }
+    }
+
+    fn confirm_finish(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            return;
+        }
+        let Some(pending) = self.pending_finish.take() else {
+            return;
+        };
+        if self.book_path.as_ref() != Some(&pending.destination)
+            || self.state.finish_action != pending.action
+            || pending.source.is_same_work(&pending.destination)
+        {
+            return;
+        }
+        match pending.action {
+            FinishAction::None => {}
+            FinishAction::MarkRead => {
+                if pending.source.unchanged() {
+                    let stamp = pending.source.stamp();
+                    let path = pending.source.path;
+                    self.validated_read.insert(path.clone());
+                    self.state.read_works.insert(path, stamp);
+                    self.state.save();
+                }
+            }
+            FinishAction::Recycle => {
+                if self.recycle_result.is_some() {
+                    self.show_recycle_error("A Recycle Bin operation is already running.");
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                let ctx = ctx.clone();
+                self.recycle_result = Some(rx);
+                std::thread::spawn(move || {
+                    let path = pending.source.path.clone();
+                    let result = pending.source.recycle();
+                    let _ = tx.send((path, result));
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn poll_recycle(&mut self) {
+        let Some(result) = &self.recycle_result else {
+            return;
+        };
+        match result.try_recv() {
+            Ok((path, result)) => {
+                self.recycle_result = None;
+                match result {
+                    Ok(()) => {
+                        self.state.read_works.remove(&path);
+                        self.validated_read.remove(&path);
+                        self.state.save();
+                        self.refresh();
+                        let message = tr(self.state.language, "已移到回收桶");
+                        self.notice = Some((message.to_owned(), Instant::now()));
+                    }
+                    Err(error) => self.show_recycle_error(&error),
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.recycle_result = None;
+                self.show_recycle_error("The Recycle Bin operation ended unexpectedly.");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn show_recycle_error(&mut self, error: &str) {
+        let label = tr(self.state.language, "無法移到回收桶");
+        self.notice = Some((format!("{label}：{error}"), Instant::now()));
+    }
+
+    fn change_finish_action(&mut self, action: FinishAction) {
+        self.cancel_pending_finish();
+        self.state.finish_action = action;
+        self.reading_round = ReadingRound::default();
+        self.state.save();
+        if self.loading.is_none()
+            && matches!(
+                self.book,
+                Some(Book::Folder { .. } | Book::Zip { .. } | Book::Extracted { .. })
+            )
+        {
+            if let Some(path) = self.book_path.clone() {
+                self.open_path(path);
+            }
+        } else if let Some(loading) = &mut self.loading {
+            loading.source = None;
+        }
     }
 
     /// 在縮圖預覽模式下，切換到目前資料夾的上一個或下一個同層資料夾。
@@ -5180,6 +5466,14 @@ impl App {
                 path: entry.path.clone(),
                 gen,
                 index,
+                read_mark: if self.state.read_works.is_empty() {
+                    None
+                } else {
+                    work_key(&entry.path).and_then(|key| {
+                        let stamp = *self.state.read_works.get(&key)?;
+                        Some((key, stamp, entry.kind))
+                    })
+                },
             });
         }
 
@@ -5338,6 +5632,35 @@ impl App {
                                         egui::Color32::GRAY,
                                     );
                                 }
+                            }
+                        }
+                        if !self.validated_read.is_empty() {
+                            if let Some(key) =
+                                work_key(&path).filter(|key| self.validated_read.contains(key))
+                            {
+                                let lang = self.state.language;
+                                let padding = egui::vec2(6.0, 3.0);
+                                let galley = painter.layout_no_wrap(
+                                    tr(lang, "已讀").to_owned(),
+                                    egui::FontId::proportional(12.0),
+                                    egui::Color32::WHITE,
+                                );
+                                let size = galley.size() + padding * 2.0;
+                                let corner = area.right_top() + egui::vec2(-size.x - 4.0, 4.0);
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(corner, size),
+                                    4.0,
+                                    egui::Color32::from_rgb(34, 93, 66),
+                                );
+                                painter.galley(corner + padding, galley, egui::Color32::WHITE);
+                                resp.context_menu(|ui| {
+                                    if ui.button(tr(lang, "取消已讀")).clicked() {
+                                        self.validated_read.remove(&key);
+                                        self.state.read_works.remove(&key);
+                                        self.state.save();
+                                        ui.close_menu();
+                                    }
+                                });
                             }
                         }
                         let label_rect = egui::Rect::from_min_max(
@@ -5817,8 +6140,9 @@ struct PagePaintOptions {
 fn paint_pages(
     painter: &egui::Painter,
     area: egui::Rect,
-    pages: &[(egui::TextureId, egui::Vec2)],
+    pages: &[(usize, egui::TextureId, egui::Vec2)],
     options: PagePaintOptions,
+    presented: &mut Vec<usize>,
 ) {
     let PagePaintOptions {
         scale: s,
@@ -5827,9 +6151,9 @@ fn paint_pages(
         magnifier,
         pointer,
     } = options;
-    let content_w: f32 = pages.iter().map(|(_, sz)| sz.x * s).sum();
+    let content_w: f32 = pages.iter().map(|(_, _, sz)| sz.x * s).sum();
     let blank_w = if cover_blank {
-        pages.first().map(|(_, size)| size.x * s).unwrap_or(0.0)
+        pages.first().map(|(_, _, size)| size.x * s).unwrap_or(0.0)
     } else {
         0.0
     };
@@ -5838,7 +6162,7 @@ fn paint_pages(
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
     if cover_blank && first_page_right {
-        if let Some((_, size)) = pages.first() {
+        if let Some((_, _, size)) = pages.first() {
             let blank_h = size.y * s;
             let blank = egui::Rect::from_min_size(
                 egui::pos2(x, area.center().y - blank_h / 2.0),
@@ -5849,11 +6173,14 @@ fn paint_pages(
         x += blank_w;
     }
 
-    for (id, size) in pages {
+    for (page, id, size) in pages {
         let sz = *size * s;
         let y = area.center().y - sz.y / 2.0;
         let rect = egui::Rect::from_min_size(egui::pos2(x, y), sz);
         painter.image(*id, rect, uv, egui::Color32::WHITE);
+        if rect.intersect(painter.clip_rect()).is_positive() {
+            presented.push(*page);
+        }
         if magnifier {
             if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
                 let lens_size = egui::vec2(190.0, 150.0);
@@ -5877,7 +6204,7 @@ fn paint_pages(
     }
 
     if cover_blank && !first_page_right {
-        if let Some((_, size)) = pages.first() {
+        if let Some((_, _, size)) = pages.first() {
             let blank_h = size.y * s;
             let blank = egui::Rect::from_min_size(
                 egui::pos2(x, area.center().y - blank_h / 2.0),
@@ -5893,6 +6220,7 @@ impl eframe::App for App {
         self.poll_loading(ctx);
         self.poll_thumbs(ctx);
         self.poll_pages(ctx);
+        self.poll_recycle();
 
         // ── 拖放開啟 ──
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
@@ -5962,6 +6290,7 @@ impl eframe::App for App {
             // macOS 慣例的 Ctrl+Cmd+F；Mac 鍵盤的 F11 預設是媒體鍵或系統的「顯示桌面」
             || ctx.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let mut close_requested = false;
+        let mut finish_action = None;
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
 
@@ -6087,7 +6416,7 @@ impl eframe::App for App {
         } else if self.book.is_some() {
             // 方向鍵固定：→ 下一頁、← 上一頁（和閱讀方向設定無關）
             if plain_key(egui::Key::ArrowRight) || key(egui::Key::Space) {
-                self.go_next(ctx);
+                self.go_next(ctx, true);
             }
             if plain_key(egui::Key::ArrowLeft) {
                 self.go_prev(ctx);
@@ -6197,7 +6526,7 @@ impl eframe::App for App {
                 Some(Slot::Ready(p)) => {
                     let looping = !matches!(self.playback, Playback::Forward | Playback::Reverse);
                     let (tex, next) = p.frame_at(self.anim_start.elapsed(), looping);
-                    frames.push((tex.clone(), p.original_size));
+                    frames.push((*i, tex.clone(), p.original_size));
                     if let Some(d) = next {
                         repaint_in = Some(match repaint_in {
                             Some(x) if x < d => x,
@@ -6376,6 +6705,8 @@ impl eframe::App for App {
                         }
                         if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
                             self.state.clear_reading_history();
+                            self.validated_read.clear();
+                            self.cancel_pending_finish();
                             clear_tree_expansion_state(ctx, &self.tree_roots);
                             self.saved_page = self.page;
                             self.notice =
@@ -6404,6 +6735,23 @@ impl eframe::App for App {
                         ui.separator();
                         ui.checkbox(&mut self.spread, tr(lang, "雙頁並排  (S)"));
                         ui.checkbox(&mut self.cover_alone, tr(lang, "封面單獨顯示  (C)"));
+                        ui.menu_button(tr(lang, "讀完換作品時"), |ui| {
+                            for (action, label) in [
+                                (FinishAction::None, "無動作"),
+                                (FinishAction::MarkRead, "標記已讀"),
+                                (FinishAction::Recycle, "移到回收桶"),
+                            ] {
+                                if ui
+                                    .radio(self.state.finish_action == action, tr(lang, label))
+                                    .clicked()
+                                {
+                                    if self.state.finish_action != action {
+                                        finish_action = Some(action);
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         ui.checkbox(&mut self.rtl, tr(lang, "雙頁由右至左排列  (R)"));
                         ui.separator();
                         ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
@@ -6872,6 +7220,7 @@ impl eframe::App for App {
         self.last_scroll_page = self.page;
         let has_book = self.book.is_some();
         let mut nav: Option<Nav> = None;
+        let mut presented = Vec::new();
 
         let mut video_panicked = false; // [video-safety]
         egui::CentralPanel::default()
@@ -6947,8 +7296,9 @@ impl eframe::App for App {
                 let cover_blank =
                     spread_enabled && self.cover_alone && self.page == 0 && frames.len() == 1;
                 let page_sizes = |fit: Fit| {
-                    frames.iter().map(move |(texture, original_size)| {
+                    frames.iter().map(move |(page, texture, original_size)| {
                         (
+                            *page,
                             texture.id(),
                             fit.page_size(texture.size_vec2(), *original_size),
                         )
@@ -6956,7 +7306,7 @@ impl eframe::App for App {
                 };
                 let content_size = |fit| {
                     let mut size = egui::Vec2::ZERO;
-                    for (_, page) in page_sizes(fit) {
+                    for (_, _, page) in page_sizes(fit) {
                         size.x += page.x;
                         size.y = size.y.max(page.y);
                     }
@@ -6987,6 +7337,7 @@ impl eframe::App for App {
                             magnifier: self.magnifier_active,
                             pointer: ctx.input(|i| i.pointer.latest_pos()),
                         },
+                        &mut presented,
                     );
                     let (pos, left, middle, right) = ctx.input(|i| {
                         (
@@ -7026,6 +7377,7 @@ impl eframe::App for App {
                                 magnifier: self.magnifier_active,
                                 pointer: ctx.input(|i| i.pointer.latest_pos()),
                             },
+                            &mut presented,
                         );
                         nav = mouse_page_nav(
                             response.clicked_by(egui::PointerButton::Primary),
@@ -7039,6 +7391,27 @@ impl eframe::App for App {
                     restore_ui_style(ui, previous_style);
                 }
             });
+
+        if pending || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            // The previous view may be drawn while the new pages are still loading.
+            presented.clear();
+        }
+        self.reading_round.presented(self.page, &presented);
+        if !errors.is_empty()
+            && self
+                .pending_finish
+                .as_ref()
+                .is_some_and(|p| self.book_path.as_ref() == Some(&p.destination))
+        {
+            self.cancel_pending_finish();
+        }
+        let painted_destination = !presented.is_empty()
+            && errors.is_empty()
+            && self
+                .pending_finish
+                .as_ref()
+                .is_some_and(|p| self.book_path.as_ref() == Some(&p.destination));
+        let painted_generation = self.page_gen.load(SeqCst);
 
         // ── 套用操作結果 ──
         for a in actions {
@@ -7070,7 +7443,7 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
             Some(Nav::Next) => {
-                self.go_next(ctx);
+                self.go_next(ctx, true);
                 ctx.request_repaint();
             }
             None => {}
@@ -7078,12 +7451,12 @@ impl eframe::App for App {
         match jump {
             Some(0) if self.video_player.is_some() => self.switch_video(false),
             Some(0) if browsing => self.switch_browse_folder(false),
-            Some(0) => self.switch_book(false),
+            Some(0) => self.switch_book(false, true),
             Some(1) => self.go_prev(ctx),
-            Some(2) => self.go_next(ctx),
+            Some(2) => self.go_next(ctx, true),
             Some(3) if self.video_player.is_some() => self.switch_video(true),
             Some(3) if browsing => self.switch_browse_folder(true),
-            Some(3) => self.switch_book(true),
+            Some(3) => self.switch_book(true, true),
             _ => {}
         }
         if let Some(p) = new_page {
@@ -7106,6 +7479,18 @@ impl eframe::App for App {
         if self.sort != sort_before {
             self.apply_sort();
             ctx.request_repaint();
+        }
+        if let Some(action) = finish_action {
+            self.change_finish_action(action);
+            ctx.request_repaint();
+        }
+        if painted_destination
+            && painted_generation == self.page_gen.load(SeqCst)
+            && !want_open_file
+            && !want_open_dir
+            && !ctx.input(|i| i.viewport().close_requested())
+        {
+            self.confirm_finish(ctx);
         }
 
         let preferences_after = (self.spread, self.rtl, self.cover_alone, self.fit, self.sort);
@@ -7168,7 +7553,7 @@ impl eframe::App for App {
                     let now = Instant::now();
                     if self.playback_due.is_some_and(|due| now >= due) {
                         if self.playback == Playback::Forward {
-                            self.go_next(ctx);
+                            self.go_next(ctx, false);
                         } else {
                             self.go_prev(ctx);
                         }

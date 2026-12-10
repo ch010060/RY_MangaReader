@@ -6,6 +6,20 @@
 // 系統送的是 Apple Event（odoc），不是命令列參數。winit 不處理這個事件，
 // 所以在 applicationWillFinishLaunching 時自己接手，把路徑交給 Rust。
 #import <Cocoa/Cocoa.h>
+#include <stdbool.h>
+#include <string.h>
+
+bool ry_trash_item(const char *path) {
+    @autoreleasepool {
+        NSString *name = [[NSFileManager defaultManager]
+            stringWithFileSystemRepresentation:path length:strlen(path)];
+        if (name == nil) {
+            return false;
+        }
+        return [[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:name]
+            resultingItemURL:NULL error:NULL];
+    }
+}
 
 typedef void (*ry_open_cb)(const char *path);
 static ry_open_cb g_cb;
