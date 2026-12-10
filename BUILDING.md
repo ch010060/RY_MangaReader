@@ -1,6 +1,6 @@
 # 建置說明（BUILDING）
 
-公開支援與發布平台為 Windows x64。macOS 僅供作者私人編譯與測試，不屬公開支援或下載平台；私人使用腳本仍保留於專案。FFmpeg 發布狀態及尚待驗證的 source bundle / relink 資訊見 `docs/FFmpeg_LICENSING.md`。本機 Windows 證據對應 FFmpeg 7.1.5 靜態建置；GPL、version3、nonfree 未啟用，發布時須附實際 evidence，不可只依本文件文字判斷。**請勿**安裝含 `gpl`、`x264`、`x265` 的 feature。
+本 fork 支援 Windows x64 與 macOS arm64。FFmpeg 發布狀態及尚待驗證的 source bundle / relink 資訊見 `docs/FFmpeg_LICENSING.md`。本機 Windows 證據對應 FFmpeg 7.1.5 靜態建置；GPL、version3、nonfree 未啟用，發布時須附實際 evidence，不可只依本文件文字判斷。**請勿**安裝含 `gpl`、`x264`、`x265` 的 feature。
 
 ## 共通
 
@@ -45,7 +45,36 @@ cargo clean -p ffmpeg-sys-the-third      # 不清掉可能沿用舊的連結結�
 
 **可重現性**：發行時保存 vcpkg 的 commit（`git -C C:\vcpkg-ffmpeg7 rev-parse HEAD`）、overlay port 與修補檔，`tools\make-ffmpeg-source-bundle.ps1` 會一併打包。
 
-macOS 建置腳本保留供作者私人使用；其輸出不屬本專案公開發布物，也不代表 macOS 支援狀態。
+## macOS（arm64，靜態 FFmpeg 7.1.5）
+
+需求：Xcode Command Line Tools（`xcode-select --install`）、Rust（rustup），以及：
+
+```bash
+brew install cmake meson ninja nasm pkgconf
+```
+
+建置與打包：
+
+```bash
+./package-macos-arm64.sh
+```
+
+腳本步驟：
+
+1. 將 `release/ffmpeg-7.1.5-source-for-RY_MangaReader.zip` 解壓到 `.ffmpeg-build/`，編譯為靜態 LGPL FFmpeg（Apple Silicon 約 1 分鐘）。已編譯過會跳過；要重編請刪除 `.ffmpeg-build/`。
+2. 以 `PKG_CONFIG_PATH`、`FFMPEG_DIR`、`CMAKE_POLICY_VERSION_MINIMUM=3.5` 執行 `cargo build --release`。若步驟 1 重編了 FFmpeg，會先 `cargo clean --release -p ffmpeg-sys-the-third`，避免沿用舊的連結結果。
+3. 打包為 `dist/macos/RY_MangaReader.app`（ad-hoc 簽章）。
+4. 驗證 FFmpeg 未啟用 GPL、version3、nonfree，且執行檔不依賴 Homebrew 動態函式庫；任一項不符即中止。
+5. 輸出 `SHA256.txt` 與 `ffmpeg-license-evidence.txt`。
+
+FFmpeg configure 參數與 Windows 不同之處：使用 `--disable-autodetect --enable-pthreads`，未啟用任何硬體解碼（Windows 為 d3d11va / d3d12va / dxva2 / mediafoundation）。
+
+腳本已處理的已知問題：
+
+- zip 不保留執行權限，`configure` 與 `*.sh` 需要 `chmod +x`。
+- `.ffmpeg-build/` 位於本 repo 內，FFmpeg 的 `version.sh` 會取用外層 repo 的 `git describe` 作為版本字串；腳本會寫入 `VERSION` 檔固定為 `7.1.5`。
+
+已驗證環境：macOS 27.2.1、Apple Silicon、rustc 1.95.0。
 
 ## 重現檢查清單
 

@@ -196,11 +196,24 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 
 完整建置步驟請參閱 `BUILDING.md`。
 
+### macOS（arm64）
+
+- 需求：Xcode Command Line Tools、Rust，以及 Homebrew 套件 `cmake`、`meson`、`ninja`、`nasm`、`pkgconf`。
+- FFmpeg 7.1.5 由 `release/` 內的原始碼包編譯為靜態 LGPL 版本，與 Windows 相同未啟用 GPL、nonfree 及 version3。
+- 與 Windows 的差異：目前未啟用硬體解碼（VideoToolbox）。
+- 建置與打包：`./package-macos-arm64.sh`，輸出 `dist/macos/RY_MangaReader.app`。
+
+詳細步驟請參閱 `BUILDING.md` 的 macOS 章節。
+
 ## 發佈與攜帶
 
 FFmpeg 與 SDL2 已靜態連結。Windows x64 執行檔仍需要 Microsoft Visual C++ 可轉散布套件（例如 `VCRUNTIME140.dll`）。
 
 散布程式時，請一併提供適用的授權文件及第三方聲明，詳見下方「授權」章節與 `THIRD_PARTY_NOTICES.md`。
+
+### macOS
+
+`.app` 只依賴 macOS 系統 framework，不需安裝 Homebrew 套件即可執行。使用 ad-hoc 簽章、未經 notarize，在其他 Mac 上第一次開啟需按右鍵 →「打開」。
 
 ## License
 
