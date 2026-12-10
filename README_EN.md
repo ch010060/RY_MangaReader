@@ -84,7 +84,7 @@ When a file is opened, the right side switches to the reading or video playback 
 | `Shift + ←` / `Shift + →` | Move one page or one spread, depending on the current viewing mode |
 | `PageDown` / `PageUp` | Move forward / backward by 10 pages; stops at the first or last page |
 | `Home` / `End` | First page / last page |
-| Click the left / right side of the viewing area | Previous page / next page |
+| Click the left / right mouse button | Previous page / next page |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
 | `Enter` (thumbnail browsing) | Open the selected file |
 | `Home` / `End` (thumbnail browsing) | Select the first / last item |
