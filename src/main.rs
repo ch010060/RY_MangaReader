@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod avif;
 mod file_info;
+mod jpeg_xl;
 mod reader_layout;
 mod work_completion;
 
@@ -28,7 +29,9 @@ use work_completion::{
     decode_mark, encode_mark, work_key, FinishAction, ReadingRound, WorkSnapshot,
 };
 
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "avif"];
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "avif", "tif", "tiff", "jxl", "ico",
+];
 const VIDEO_EXTS: &[&str] = &[
     "webm", "flv", "mpg", "mpeg", "mkv", "avi", "wmv", "rmvb", "mp4", "mov",
 ];
@@ -219,29 +222,72 @@ fn discard_stream_limited<R: Read + ?Sized>(
     }
 }
 
+struct DecodedPicture {
+    image: image::DynamicImage,
+    format: &'static str,
+    preview_only: bool,
+}
+
 /// 自動判斷圖片格式並解碼，同時限制圖片尺寸與記憶體用量。
-fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+fn decode_dynamic(bytes: &[u8]) -> Result<DecodedPicture, String> {
+    use image::{ImageDecoder, ImageFormat};
+
     if avif::is_avif(bytes) {
-        return avif::decode(bytes, MAX_DECODE_PIXELS);
+        return Ok(DecodedPicture {
+            image: avif::decode(bytes, MAX_DECODE_PIXELS)?,
+            format: "AVIF",
+            preview_only: false,
+        });
     }
-    // 先只讀圖片檔頭取得尺寸，太大的圖片不進入解碼
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_dimensions()
-        .map_err(|e| e.to_string())?;
-    if (w as u64) * (h as u64) > MAX_DECODE_PIXELS {
-        return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
+    if jpeg_xl::is_jpeg_xl(bytes) {
+        let (image, preview_only) = jpeg_xl::decode(bytes)?;
+        return Ok(DecodedPicture {
+            image,
+            format: "JPEG XL",
+            preview_only,
+        });
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
+    let format = image::guess_format(bytes).map_err(|error| error.to_string())?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    reader.decode().map_err(|e| e.to_string())
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+        return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|error| error.to_string())?;
+    decoder
+        .set_limits(limits)
+        .map_err(|error| error.to_string())?;
+    let preview_only = format == ImageFormat::Tiff
+        && tiff::decoder::Decoder::new(std::io::Cursor::new(bytes))
+            .map_or(true, |decoder| decoder.more_images());
+    let format = match format {
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Tiff => "TIFF",
+        other => other.extensions_str().first().copied().unwrap_or(""),
+    };
+    let orientation = if format == "TIFF" {
+        Some(decoder.orientation().map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    Ok(DecodedPicture {
+        image,
+        format,
+        preview_only,
+    })
 }
 
 /// 解碼一頁；萬一解碼器遇到損毀的檔案而 panic，只當成這一頁讀取失敗，不讓整個程式當掉
@@ -253,28 +299,37 @@ fn safe_decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
 struct DecodedPage {
     frames: Vec<(egui::ColorImage, Duration)>,
     file_info: FileInfo,
+    preview_only: bool,
     /// 尺寸超過貼圖上限時，仍以縮小前的尺寸計算固定倍率。
     original_size: Option<egui::Vec2>,
 }
 
 /// 解出一頁的所有畫格：一般圖片只有一格；多畫格的 GIF 會回傳整段動畫
 fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
-    let animated = if bytes.starts_with(b"GIF8") {
-        decode_gif_frames(bytes)
+    let (animation, format) = if bytes.starts_with(b"GIF8") {
+        (decode_gif_frames(bytes), "GIF")
     } else if bytes.get(8..12) == Some(b"WEBP") {
-        decode_webp_frames(bytes)
+        (decode_webp_frames(bytes), "WebP")
     } else {
-        None
+        (None, "")
     };
-    if let Some(frames) = animated {
+    if let Some(frames) = animation {
         return Ok(DecodedPage {
             frames,
-            file_info: FileInfo::default(),
+            file_info: FileInfo {
+                image_format: Some(format),
+                ..FileInfo::default()
+            },
+            preview_only: false,
             original_size: None,
         });
     }
 
-    let img = decode_dynamic(bytes)?;
+    let DecodedPicture {
+        image: img,
+        format,
+        preview_only,
+    } = decode_dynamic(bytes)?;
     let (img, original_size) = if img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE
     {
         let original_size = egui::vec2(img.width() as f32, img.height() as f32);
@@ -294,7 +349,11 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
     let frame = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Ok(DecodedPage {
         frames: vec![(frame, Duration::ZERO)],
-        file_info: FileInfo::default(),
+        file_info: FileInfo {
+            image_format: Some(format),
+            ..FileInfo::default()
+        },
+        preview_only,
         original_size,
     })
 }
@@ -407,6 +466,7 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, Duration)>>
 struct PageImage {
     frames: Vec<(egui::TextureHandle, Duration)>,
     file_info: FileInfo,
+    preview_only: bool,
     original_size: Option<egui::Vec2>,
     duration: Duration,
     /// 所有畫格的貼圖約佔多少記憶體（寬 × 高 × 4）
@@ -569,6 +629,7 @@ fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
             .map(|image| DecodedPage {
                 frames: vec![(image, Duration::ZERO)],
                 file_info: FileInfo::default(),
+                preview_only: false,
                 original_size: None,
             })
         }
@@ -577,11 +638,6 @@ fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
             let mut page = safe_decode_page(&bytes)?;
             page.file_info.bytes = Some(bytes.len() as u64);
             page.file_info.modified = modified;
-            page.file_info.image_format = if avif::is_avif(&bytes) {
-                Some(image::ImageFormat::Avif)
-            } else {
-                image::guess_format(&bytes).ok()
-            };
             Ok(page)
         }
     }
@@ -2235,7 +2291,9 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
             None => return None,
         }
     };
-    decode_dynamic(&bytes).ok().map(thumbnail_color)
+    decode_dynamic(&bytes)
+        .ok()
+        .map(|picture| thumbnail_color(picture.image))
 }
 
 fn thumbnail_color(img: image::DynamicImage) -> egui::ColorImage {
@@ -2913,6 +2971,9 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "縮放") => "缩放",
         (Language::English, "縮放") => "Zoom",
         (Language::Japanese, "縮放") => "倍率",
+        (Language::SimplifiedChinese, "僅預覽第一張") => "仅预览第一张",
+        (Language::English, "僅預覽第一張") => "First frame only",
+        (Language::Japanese, "僅預覽第一張") => "先頭フレームのみ",
         (Language::SimplifiedChinese, "讀完換作品時") => "读完切换作品时",
         (Language::English, "讀完換作品時") => "After finishing a work",
         (Language::Japanese, "讀完換作品時") => "読了して次の作品へ進むとき",
@@ -5059,6 +5120,7 @@ impl App {
                     Slot::Ready(PageImage {
                         frames,
                         file_info: page.file_info,
+                        preview_only: page.preview_only,
                         original_size: page.original_size,
                         duration,
                         bytes,
@@ -6711,7 +6773,13 @@ impl eframe::App for App {
                 .join("-");
             let name = vis.first().map(|&i| book.name(i)).unwrap_or_default();
             if self.status.is_empty() {
-                format!("{label} / {len}　{name}")
+                if vis.iter().any(|page| {
+                    matches!(self.cache.get(page), Some(Slot::Ready(image)) if image.preview_only)
+                }) {
+                    format!("{label} / {len}　{name}　{}", tr(self.state.language, "僅預覽第一張"))
+                } else {
+                    format!("{label} / {len}　{name}")
+                }
             } else {
                 format!(
                     "{}　（{label} / {len}）",
@@ -7600,7 +7668,12 @@ impl eframe::App for App {
             // The previous view may be drawn while the new pages are still loading.
             presented.clear();
         }
-        self.reading_round.presented(self.page, &presented);
+        if self.reading_round.is_tracking() {
+            let read_pages: Vec<_> = presented.iter().copied().filter(|page| {
+                matches!(self.cache.get(page), Some(Slot::Ready(image)) if !image.preview_only)
+            }).collect();
+            self.reading_round.presented(self.page, &read_pages);
+        }
         if !errors.is_empty()
             && self
                 .pending_finish
@@ -7709,15 +7782,15 @@ impl eframe::App for App {
         }
 
         if want_open_file {
+            let extensions: Vec<_> = ARCHIVE_EXTS
+                .iter()
+                .chain(IMAGE_EXTS)
+                .chain(VIDEO_EXTS)
+                .copied()
+                .chain(std::iter::once("pdf"))
+                .collect();
             if let Some(p) = rfd::FileDialog::new()
-                .add_filter(
-                    tr(self.state.language, "漫畫 / 圖片 / 影片"),
-                    &[
-                        "zip", "cbz", "rar", "cbr", "7z", "cb7", "jpg", "jpeg", "png", "gif",
-                        "bmp", "webp", "avif", "pdf", "webm", "flv", "mpg", "mpeg", "mkv", "avi",
-                        "wmv", "rmvb", "mp4", "mov",
-                    ],
-                )
+                .add_filter(tr(self.state.language, "漫畫 / 圖片 / 影片"), &extensions)
                 .pick_file()
             {
                 self.open_path(p);

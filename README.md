@@ -9,7 +9,7 @@ It supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (LGPL build) 
 
 ## 功能特色
 
-- 支援 JPG、PNG、GIF、BMP、WebP 與靜態 AVIF 圖片。
+- 支援 JPEG（.jpg、.jpeg、.jpe、.jfif）、PNG、GIF、BMP、WebP、AVIF、TIFF（.tif、.tiff）、JPEG XL（.jxl）與 ICO 圖片。
 - 支援 PDF 閱讀，逐頁繪製並提供縮圖預覽。
 - 支援 WebM、FLV、MPG/MPEG、MKV、AVI、WMV、RMVB、MP4、MOV 等影片格式（使用 FFmpeg 解碼）。
 - 支援資料夾、ZIP / CBZ、RAR / CBR、7z / CB7。
@@ -169,6 +169,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 - GIF 動畫會自動播放，翻頁時從頭播放。
 - 為避免耗盡記憶體，畫格過多或尺寸過大的 GIF 只會播放前面一段，最多約 300 格。
 - GIF 與動態 WebP 支援動畫播放。
+- 多頁 TIFF 和動畫 JPEG XL 目前可預覽第一張，這類檔案所在的作品不會觸發讀完後的標記或回收。
 - 自動播放會等目前頁面的動畫播放完畢後再切換。
 - 縮圖中的動畫只顯示第一格。
 
@@ -280,7 +281,7 @@ cargo install cargo-about
 主要第三方套件包括：
 
 - **GUI**：egui、eframe
-- **圖片**：image
+- **圖片**：image、jxl-oxide（JPEG XL）
 - **壓縮檔**：zip、unrar、sevenz-rust2
 - **檔案選擇**：rfd
 - **日期與編碼**：chrono、encoding_rs

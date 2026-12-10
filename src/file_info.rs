@@ -9,7 +9,7 @@ use eframe::egui;
 pub struct FileInfo {
     pub bytes: Option<u64>,
     pub modified: Option<NaiveDateTime>,
-    pub image_format: Option<image::ImageFormat>,
+    pub image_format: Option<&'static str>,
 }
 
 impl FileInfo {
@@ -75,7 +75,7 @@ impl Overlay<'_> {
         let mut lines = vec![title];
         let mut file = Vec::new();
         if let Some(format) = self.file.image_format {
-            file.push(format!("{format:?}").to_uppercase());
+            file.push(format.to_uppercase());
         } else if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
             file.push(super::display_name(ext).to_uppercase());
         }
@@ -199,7 +199,7 @@ mod tests {
             page: Some((0, 33)),
             file: FileInfo {
                 bytes: Some(2_654 * 1024),
-                image_format: Some(image::ImageFormat::Png),
+                image_format: Some("PNG"),
                 ..Default::default()
             },
             dimensions: Some(egui::vec2(1426.0, 2014.0)),

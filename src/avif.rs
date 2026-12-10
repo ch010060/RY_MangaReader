@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn decodes_transparent_avif_and_rejects_truncated_input() {
-        let rgba = decode_dynamic(SAMPLE).unwrap().into_rgba8();
+        let rgba = decode_dynamic(SAMPLE).unwrap().image.into_rgba8();
         assert_eq!(rgba.dimensions(), (8, 6));
         let [r, g, b, a] = rgba.get_pixel(0, 0).0;
         assert!(r >= 250 && g <= 5 && b <= 5);
@@ -198,7 +198,7 @@ mod tests {
     fn applies_avif_presentation_to_pages_and_thumbnails() {
         // A 10×8 raster with a black border. avifenc -l --crop 2,2,6,4 --irot 1 --imir 1.
         let bytes = include_bytes!("../tests/fixtures/presentation.avif");
-        let rgba = decode_dynamic(bytes).unwrap().into_rgba8();
+        let rgba = decode_dynamic(bytes).unwrap().image.into_rgba8();
         assert_eq!(rgba.dimensions(), (4, 6));
         assert_eq!(rgba.get_pixel(0, 0).0, [0, 255, 255, 255]);
         assert_eq!(rgba.get_pixel(3, 0).0, [0, 0, 255, 255]);
@@ -244,7 +244,7 @@ mod tests {
             assert_eq!(page.frames[0].0.size, [8, 6]);
             assert_eq!(page.frames[0].1, Duration::ZERO);
             assert_eq!(page.file_info.bytes, Some(SAMPLE.len() as u64));
-            assert_eq!(page.file_info.image_format, Some(image::ImageFormat::Avif));
+            assert_eq!(page.file_info.image_format, Some("AVIF"));
             if path == &cbz_path {
                 let expected = chrono::NaiveDate::from_ymd_opt(2021, 5, 18)
                     .unwrap()
