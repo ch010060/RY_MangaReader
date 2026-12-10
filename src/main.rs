@@ -20,9 +20,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod avif;
 mod file_info;
+mod image_display;
 mod jpeg_xl;
 mod reader_layout;
 mod work_completion;
+
+use image_display::{AutoTone, Resampler, Resampling, Rotation};
 
 use file_info::{FileInfo, Overlay};
 use work_completion::{
@@ -465,6 +468,7 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, Duration)>>
 /// 一頁的內容：一般圖片只有 1 個畫格，GIF 動畫有多個
 struct PageImage {
     frames: Vec<(egui::TextureHandle, Duration)>,
+    resample_source: Option<Arc<egui::ColorImage>>,
     file_info: FileInfo,
     preview_only: bool,
     original_size: Option<egui::Vec2>,
@@ -535,6 +539,7 @@ struct PageJob {
     gen: u64,
     index: usize,
     source: PageSource,
+    tone: AutoTone,
 }
 
 struct PageResult {
@@ -674,7 +679,10 @@ fn spawn_page_workers(
             if job.index.abs_diff(view_page.load(SeqCst)) > CACHE_RADIUS + 2 {
                 continue; // 使用者已經翻得很遠，這頁不用解了
             }
-            let page = load_page_frames(job.source);
+            let page = load_page_frames(job.source).map(|mut page| {
+                job.tone.apply(&mut page.frames);
+                page
+            });
             let sent = res_tx.send(PageResult {
                 gen: job.gen,
                 index: job.index,
@@ -3077,6 +3085,33 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
         (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
         (Language::Japanese, "縮圖工作執行緒") => "サムネイルの処理スレッド数",
+        (Language::SimplifiedChinese, "縮放演算法") => "缩放算法",
+        (Language::English, "縮放演算法") => "Resampling",
+        (Language::Japanese, "縮放演算法") => "拡大縮小フィルター",
+        (Language::SimplifiedChinese, "雙線性（快速）") => "双线性（快速）",
+        (Language::English, "雙線性（快速）") => "Bilinear (Fast)",
+        (Language::Japanese, "雙線性（快速）") => "バイリニア（高速）",
+        (Language::SimplifiedChinese, "雙三次（Bicubic）") => "双三次（Bicubic）",
+        (Language::English, "雙三次（Bicubic）") => "Bicubic",
+        (Language::Japanese, "雙三次（Bicubic）") => "バイキュービック",
+        (Language::SimplifiedChinese, "旋轉頁面") => "旋转页面",
+        (Language::English, "旋轉頁面") => "Rotate Pages",
+        (Language::Japanese, "旋轉頁面") => "ページを回転",
+        (Language::SimplifiedChinese, "向左旋轉 90°") => "向左旋转 90°",
+        (Language::English, "向左旋轉 90°") => "Rotate Left 90°",
+        (Language::Japanese, "向左旋轉 90°") => "左へ 90° 回転",
+        (Language::SimplifiedChinese, "向右旋轉 90°") => "向右旋转 90°",
+        (Language::English, "向右旋轉 90°") => "Rotate Right 90°",
+        (Language::Japanese, "向右旋轉 90°") => "右へ 90° 回転",
+        (Language::SimplifiedChinese, "重設旋轉") => "重置旋转",
+        (Language::English, "重設旋轉") => "Reset Rotation",
+        (Language::Japanese, "重設旋轉") => "回転をリセット",
+        (Language::SimplifiedChinese, "自動亮度") => "自动亮度",
+        (Language::English, "自動亮度") => "Auto Brightness",
+        (Language::Japanese, "自動亮度") => "明るさを自動調整",
+        (Language::SimplifiedChinese, "自動對比") => "自动对比度",
+        (Language::English, "自動對比") => "Auto Contrast",
+        (Language::Japanese, "自動對比") => "コントラストを自動調整",
         (Language::SimplifiedChinese, "自動（全速）") => "自动（全速）",
         (Language::English, "自動（全速）") => "Auto (Full Speed)",
         (Language::Japanese, "自動（全速）") => "自動（全速）",
@@ -3602,6 +3637,8 @@ struct State {
     sort_asc: Option<bool>,
     show_sidebar: Option<bool>,
     show_file_info: Option<bool>,
+    resampling: Resampling,
+    auto_tone: AutoTone,
     thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
     tree_expanded: HashSet<String>,
@@ -3712,6 +3749,9 @@ impl State {
                     }
                     "spread" => st.spread = v.parse().ok(),
                     "show_file_info" => st.show_file_info = v.parse().ok(),
+                    "resampling" => st.resampling = Resampling::parse(v),
+                    "auto_brightness" => st.auto_tone.brightness = v.parse().unwrap_or_default(),
+                    "auto_contrast" => st.auto_tone.contrast = v.parse().unwrap_or_default(),
                     "rtl" => st.rtl = v.parse().ok(),
                     "mouse_left_button_next" => {
                         st.mouse_left_button_next = v.parse().unwrap_or_default()
@@ -3800,6 +3840,12 @@ impl State {
         if let Some(v) = self.show_file_info {
             out.push_str(&format!("show_file_info\t{v}\n"));
         }
+        out.push_str(&format!(
+            "resampling\t{}\nauto_brightness\t{}\nauto_contrast\t{}\n",
+            self.resampling.as_str(),
+            self.auto_tone.brightness,
+            self.auto_tone.contrast
+        ));
         if let Some(v) = self.rtl {
             out.push_str(&format!("rtl\t{v}\n"));
         }
@@ -3927,6 +3973,22 @@ fn reader_zoom_wheel(input: &egui::InputState, panel: egui::Rect) -> f32 {
 #[cfg(test)]
 mod zoom_tests {
     use super::*;
+
+    #[test]
+    fn image_display_preferences_survive_saving_and_loading() {
+        let defaults = State::from_text("fit\twidth\n");
+        assert_eq!(defaults.resampling, Resampling::Linear);
+        assert_eq!(defaults.auto_tone, AutoTone::default());
+        let settings =
+            State::from_text("resampling\tlanczos3\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
+        let reloaded = State::from_text(&settings.to_text());
+        assert_eq!(reloaded.resampling, Resampling::Lanczos3);
+        assert!(reloaded.auto_tone.brightness && reloaded.auto_tone.contrast);
+        assert_eq!(
+            State::from_text("resampling\tunknown\n").resampling,
+            Resampling::Linear
+        );
+    }
 
     #[test]
     fn fixed_zoom_round_trips_through_settings() {
@@ -4141,6 +4203,8 @@ struct App {
     folder_media_pos: Option<usize>,
     page: usize,
     cache: HashMap<usize, Slot>,
+    resampler: Resampler,
+    rotation: Rotation,
     spread: bool,
     rtl: bool,
     cover_alone: bool,
@@ -4395,6 +4459,8 @@ impl App {
             page_rx,
             page_gen,
             view_page,
+            resampler: Resampler::new(ctx.clone()),
+            rotation: Rotation::default(),
             last_view: Vec::new(),
             video_player: None,
             audio_device,
@@ -4656,6 +4722,7 @@ impl App {
         self.list_seen = usize::MAX;
         self.loading = None;
         self.reset_pages();
+        self.rotation = Rotation::default();
         self.last_view.clear();
         self.status.clear();
         self.saved_page = usize::MAX;
@@ -4929,6 +4996,7 @@ impl App {
                 .unwrap_or_else(|| PathBuf::from("."))
         };
         self.reset_pages();
+        self.rotation = Rotation::default();
         self.last_view.clear();
         self.reading_round = ReadingRound::new(source, len);
         if self.pending_finish.as_ref().is_some_and(|pending| {
@@ -5096,14 +5164,23 @@ impl App {
             let index = res.index;
             let slot = match res.page {
                 Ok(page) if !page.frames.is_empty() => {
+                    let keep_source =
+                        self.state.resampling != Resampling::Linear && page.frames.len() == 1;
+                    let mut resample_source = None;
                     let frames: Vec<(egui::TextureHandle, Duration)> = page
                         .frames
                         .into_iter()
                         .enumerate()
                         .map(|(n, (img, delay))| {
+                            let data = egui::ImageData::from(img);
+                            if let egui::ImageData::Color(image) = &data {
+                                if keep_source {
+                                    resample_source = Some(image.clone());
+                                }
+                            }
                             let tex = ctx.load_texture(
                                 format!("page{index}-{n}"),
-                                img,
+                                data,
                                 egui::TextureOptions::LINEAR,
                             );
                             (tex, delay)
@@ -5116,9 +5193,11 @@ impl App {
                             let sz = t.size();
                             sz[0] * sz[1] * 4
                         })
-                        .sum();
+                        .sum::<usize>()
+                        * if keep_source { 2 } else { 1 };
                     Slot::Ready(PageImage {
                         frames,
+                        resample_source,
                         file_info: page.file_info,
                         preview_only: page.preview_only,
                         original_size: page.original_size,
@@ -5148,6 +5227,7 @@ impl App {
                         gen,
                         index: i,
                         source,
+                        tone: self.state.auto_tone,
                     };
                     if self.page_tx.send(job).is_ok() {
                         Slot::Pending
@@ -6327,12 +6407,20 @@ struct PagePaintOptions {
     first_page_right: bool,
     magnifier: bool,
     pointer: Option<egui::Pos2>,
+    rotation: Rotation,
+}
+
+struct PaintPage {
+    index: usize,
+    texture: egui::TextureId,
+    original: egui::TextureId,
+    size: egui::Vec2,
 }
 
 fn paint_pages(
     painter: &egui::Painter,
     area: egui::Rect,
-    pages: &[(usize, egui::TextureId, egui::Vec2)],
+    pages: &[PaintPage],
     options: PagePaintOptions,
     presented: &mut Vec<usize>,
 ) {
@@ -6342,10 +6430,11 @@ fn paint_pages(
         first_page_right,
         magnifier,
         pointer,
+        rotation,
     } = options;
-    let content_w: f32 = pages.iter().map(|(_, _, sz)| sz.x * s).sum();
+    let content_w: f32 = pages.iter().map(|page| page.size.x * s).sum();
     let blank_w = if cover_blank {
-        pages.first().map(|(_, _, size)| size.x * s).unwrap_or(0.0)
+        pages.first().map(|page| page.size.x * s).unwrap_or(0.0)
     } else {
         0.0
     };
@@ -6354,8 +6443,8 @@ fn paint_pages(
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
     if cover_blank && first_page_right {
-        if let Some((_, _, size)) = pages.first() {
-            let blank_h = size.y * s;
+        if let Some(page) = pages.first() {
+            let blank_h = page.size.y * s;
             let blank = egui::Rect::from_min_size(
                 egui::pos2(x, area.center().y - blank_h / 2.0),
                 egui::vec2(blank_w, blank_h),
@@ -6365,13 +6454,13 @@ fn paint_pages(
         x += blank_w;
     }
 
-    for (page, id, size) in pages {
-        let sz = *size * s;
+    for page in pages {
+        let sz = page.size * s;
         let y = area.center().y - sz.y / 2.0;
         let rect = egui::Rect::from_min_size(egui::pos2(x, y), sz);
-        painter.image(*id, rect, uv, egui::Color32::WHITE);
+        rotation.paint(painter, page.texture, rect, uv);
         if rect.intersect(painter.clip_rect()).is_positive() {
-            presented.push(*page);
+            presented.push(page.index);
         }
         if magnifier {
             if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
@@ -6384,7 +6473,7 @@ fn paint_pages(
                 let u = ((pos.x - rect.left()) / rect.width() - uw * 0.5).clamp(0.0, 1.0 - uw);
                 let v = ((pos.y - rect.top()) / rect.height() - vh * 0.5).clamp(0.0, 1.0 - vh);
                 let crop = egui::Rect::from_min_size(egui::pos2(u, v), egui::vec2(uw, vh));
-                painter.image(*id, lens, crop, egui::Color32::WHITE);
+                rotation.paint(painter, page.original, lens, crop);
                 painter.rect_stroke(
                     lens,
                     2.0,
@@ -6396,8 +6485,8 @@ fn paint_pages(
     }
 
     if cover_blank && !first_page_right {
-        if let Some((_, _, size)) = pages.first() {
-            let blank_h = size.y * s;
+        if let Some(page) = pages.first() {
+            let blank_h = page.size.y * s;
             let blank = egui::Rect::from_min_size(
                 egui::pos2(x, area.center().y - blank_h / 2.0),
                 egui::vec2(blank_w, blank_h),
@@ -6437,6 +6526,9 @@ impl eframe::App for App {
 
         let sort_before = self.sort;
         let preferences_before = (self.spread, self.rtl, self.cover_alone, self.fit, self.sort);
+        let resampling_before = self.state.resampling;
+        let tone_before = self.state.auto_tone;
+        let rotation_before = self.rotation;
         let browsing = self.book.is_none() && self.video_player.is_none() && self.loading.is_none();
 
         // ── 鍵盤 ──
@@ -7003,6 +7095,43 @@ impl eframe::App for App {
                                 }
                             }
                         });
+                        ui.menu_button(tr(lang, "縮放演算法"), |ui| {
+                            for (filter, label) in [
+                                (Resampling::Linear, "雙線性（快速）"),
+                                (Resampling::Bicubic, "雙三次（Bicubic）"),
+                                (Resampling::Lanczos3, "Lanczos3"),
+                            ] {
+                                if ui
+                                    .radio_value(
+                                        &mut self.state.resampling,
+                                        filter,
+                                        tr(lang, label),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
+                            ui.add_enabled_ui(
+                                self.book.is_some() && self.video_player.is_none(),
+                                |ui| {
+                                    for (rotation, label) in [
+                                        (self.rotation.left(), "向左旋轉 90°"),
+                                        (self.rotation.right(), "向右旋轉 90°"),
+                                        (Rotation::default(), "重設旋轉"),
+                                    ] {
+                                        if ui.button(tr(lang, label)).clicked() {
+                                            self.rotation = rotation;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
+                        ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
                         ui.separator();
                         ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
                             let previous = self.state.thumbnail_workers;
@@ -7420,7 +7549,7 @@ impl eframe::App for App {
         }
 
         // ── 中央顯示區 ──
-        let reset_scroll = self.page != self.last_scroll_page;
+        let reset_scroll = self.page != self.last_scroll_page || self.rotation != rotation_before;
         self.last_scroll_page = self.page;
         let has_book = self.book.is_some();
         let mut nav: Option<Nav> = None;
@@ -7429,6 +7558,17 @@ impl eframe::App for App {
             self.state.show_file_info = Some(show_file_info);
             self.state.save();
         }
+        let resampling = self.state.resampling;
+        if resampling != resampling_before || self.state.auto_tone != tone_before {
+            self.state.save();
+            if self.state.auto_tone != tone_before
+                || (resampling == Resampling::Linear) != (resampling_before == Resampling::Linear)
+            {
+                self.reset_pages();
+                ctx.request_repaint();
+            }
+        }
+        self.resampler.prepare(ctx, resampling, &frames);
         let show_file_info = self.fullscreen && show_file_info;
 
         let mut video_panicked = false; // [video-safety]
@@ -7522,18 +7662,15 @@ impl eframe::App for App {
                 let spread_enabled = self.spread;
                 let cover_blank =
                     spread_enabled && self.cover_alone && self.page == 0 && frames.len() == 1;
+                let rotation = self.rotation;
                 let page_sizes = |fit: Fit| {
-                    frames.iter().map(move |(page, texture, original_size)| {
-                        (
-                            *page,
-                            texture.id(),
-                            fit.page_size(texture.size_vec2(), *original_size),
-                        )
+                    frames.iter().map(move |(_, texture, original_size)| {
+                        rotation.size(fit.page_size(texture.size_vec2(), *original_size))
                     })
                 };
                 let content_size = |fit| {
                     let mut size = egui::Vec2::ZERO;
-                    for (_, _, page) in page_sizes(fit) {
+                    for page in page_sizes(fit) {
                         size.x += page.x;
                         size.y = size.y.max(page.y);
                     }
@@ -7547,9 +7684,32 @@ impl eframe::App for App {
                     self.fit = self.fit.step_fixed(current_scale, wheel_zoom > 0.0);
                 }
                 let fit = self.fit;
-                let imgs: Vec<_> = page_sizes(fit).collect();
                 let content = content_size(fit);
                 let scale = fit.scale(panel.size(), content);
+                let pixels_per_point = ctx.pixels_per_point();
+                let imgs: Vec<_> = frames
+                    .iter()
+                    .zip(page_sizes(fit))
+                    .map(|((page, original, _), size)| {
+                        let mut texture = original.id();
+                        if let Some(Slot::Ready(image)) = self.cache.get(page) {
+                            if let Some(source) = &image.resample_source {
+                                if image.frames[0].0.id() == original.id() {
+                                    let target = rotation.size(size) * scale * pixels_per_point;
+                                    texture = self
+                                        .resampler
+                                        .texture(original, source, target, resampling);
+                                }
+                            }
+                        }
+                        PaintPage {
+                            index: *page,
+                            texture,
+                            original: original.id(),
+                            size,
+                        }
+                    })
+                    .collect();
 
                 if fit == Fit::Window {
                     let (rect, _) = ui.allocate_exact_size(panel.size(), egui::Sense::click());
@@ -7563,6 +7723,7 @@ impl eframe::App for App {
                             first_page_right: self.rtl,
                             magnifier: self.magnifier_active,
                             pointer: ctx.input(|i| i.pointer.latest_pos()),
+                            rotation,
                         },
                         &mut presented,
                     );
@@ -7603,6 +7764,7 @@ impl eframe::App for App {
                                 first_page_right: self.rtl,
                                 magnifier: self.magnifier_active,
                                 pointer: ctx.input(|i| i.pointer.latest_pos()),
+                                rotation,
                             },
                             &mut presented,
                         );
