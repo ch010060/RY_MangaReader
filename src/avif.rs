@@ -223,8 +223,12 @@ mod tests {
         fs::write(&image_path, SAMPLE).unwrap();
         let cbz_path = dir.path().join("book.cbz");
         let mut archive = zip::ZipWriter::new(fs::File::create(&cbz_path).unwrap());
+        let modified = zip::DateTime::from_date_and_time(2021, 5, 18, 13, 37, 12).unwrap();
         archive
-            .start_file("001.AVIF", zip::write::SimpleFileOptions::default())
+            .start_file(
+                "001.AVIF",
+                zip::write::SimpleFileOptions::default().last_modified_time(modified),
+            )
             .unwrap();
         archive.write_all(SAMPLE).unwrap();
         archive.finish().unwrap();
@@ -239,6 +243,14 @@ mod tests {
             assert_eq!(page.frames.len(), 1);
             assert_eq!(page.frames[0].0.size, [8, 6]);
             assert_eq!(page.frames[0].1, Duration::ZERO);
+            assert_eq!(page.file_info.bytes, Some(SAMPLE.len() as u64));
+            assert_eq!(page.file_info.image_format, Some(image::ImageFormat::Avif));
+            if path == &cbz_path {
+                let expected = chrono::NaiveDate::from_ymd_opt(2021, 5, 18)
+                    .unwrap()
+                    .and_hms_opt(13, 37, 12);
+                assert_eq!(page.file_info.modified, expected);
+            }
             assert_eq!(make_thumb(path).unwrap().pixels[0].a(), 128);
         }
     }
