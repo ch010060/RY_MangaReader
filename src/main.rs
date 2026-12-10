@@ -3541,6 +3541,8 @@ struct App {
     cover_alone: bool,
     fit: Fit,
     fullscreen: bool,
+    /// 作業系統上一次回報的全螢幕狀態（macOS 綠色按鈕也能切換全螢幕）
+    os_fullscreen: Option<bool>,
     status: String,
     state: State,
     saved_page: usize,
@@ -3734,6 +3736,7 @@ impl App {
             cover_alone,
             fit,
             fullscreen: false,
+            os_fullscreen: None,
             status: String::new(),
             state,
             saved_page: usize::MAX,
@@ -5538,6 +5541,22 @@ impl eframe::App for App {
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
             self.open_path(p);
         }
+        // ── macOS：Finder 開檔（Apple Event）──
+        #[cfg(target_os = "macos")]
+        if let Some(p) = macos_open::take() {
+            self.open_path(p);
+        }
+
+        // 以作業系統回報的全螢幕狀態為準：macOS 可用綠色按鈕進出全螢幕，
+        // 若只靠自己的旗標，Esc / F11 會判斷錯誤。只在回報值改變時同步，
+        // 避免切換動畫期間被尚未更新的舊值蓋回去。
+        let os_fullscreen = ctx.input(|i| i.viewport().fullscreen);
+        if os_fullscreen != self.os_fullscreen {
+            if let Some(fs) = os_fullscreen {
+                self.fullscreen = fs;
+            }
+            self.os_fullscreen = os_fullscreen;
+        }
 
         let sort_before = self.sort;
         let preferences_before = (self.spread, self.rtl, self.cover_alone, self.fit, self.sort);
@@ -5582,7 +5601,9 @@ impl eframe::App for App {
         };
         let mut want_open_file = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
         let mut want_open_dir = false;
-        let mut toggle_fullscreen = key(egui::Key::F11);
+        let mut toggle_fullscreen = key(egui::Key::F11)
+            // macOS 慣例的 Ctrl+Cmd+F；Mac 鍵盤的 F11 預設是媒體鍵或系統的「顯示桌面」
+            || ctx.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let mut close_requested = false;
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
@@ -6840,6 +6861,51 @@ fn setup_fonts(ctx: &egui::Context) {
     }
 }
 
+/// macOS：接收 Finder 開檔的 Apple Event（實作在 src/macos_open.m）
+#[cfg(target_os = "macos")]
+mod macos_open {
+    use eframe::egui;
+    use std::ffi::{c_char, CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+    extern "C" {
+        fn ry_install_open_handler(cb: extern "C" fn(*const c_char));
+    }
+
+    extern "C" fn on_open(path: *const c_char) {
+        if path.is_null() {
+            return;
+        }
+        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+        if let Ok(mut pending) = PENDING.lock() {
+            pending.push(PathBuf::from(OsStr::from_bytes(bytes)));
+        }
+        // App 閒置時不會重畫，要主動喚醒才會處理
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 必須在 eframe::run_native 之前呼叫（要趕在 AppKit 完成啟動前註冊）
+    pub fn install() {
+        unsafe { ry_install_open_handler(on_open) }
+    }
+
+    pub fn set_ctx(ctx: &egui::Context) {
+        let _ = CTX.set(ctx.clone());
+    }
+
+    /// 一次選多個檔案時只開最後一個（App 一次只顯示一本）
+    pub fn take() -> Option<PathBuf> {
+        PENDING.lock().ok()?.drain(..).last()
+    }
+}
+
 /// 視窗左上角與工作列的圖示（從 assets/icon.ico 載入）
 fn load_window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/icon.ico"))
@@ -6855,6 +6921,8 @@ fn load_window_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    macos_open::install();
     let options = eframe::NativeOptions {
         viewport: {
             let mut vb = egui::ViewportBuilder::default()
@@ -6873,6 +6941,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            macos_open::set_ctx(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(App::new(arg, cc.egui_ctx.clone())))
         }),

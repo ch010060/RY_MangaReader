@@ -79,6 +79,36 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <!-- 讓 App 出現在 Finder 的「打開檔案的應用程式」；Alternate 表示不搶預設開啟程式 -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>RY MangaReader Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.image</string>
+                <string>public.audiovisual-content</string>
+                <string>com.adobe.pdf</string>
+                <string>public.zip-archive</string>
+                <string>com.rarlab.rar-archive</string>
+                <string>org.7-zip.7-zip-archive</string>
+                <string>public.folder</string>
+            </array>
+        </dict>
+        <dict>
+            <!-- 系統沒有對應 UTI 的副檔名 -->
+            <key>CFBundleTypeName</key><string>Comic Book Archive / Video</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>cbz</string><string>cbr</string><string>cb7</string>
+                <string>mkv</string><string>webm</string><string>flv</string><string>rmvb</string>
+            </array>
+        </dict>
+    </array>
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP"

@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     link_static_ffmpeg_system_libs();
+    compile_macos_open_handler();
 
     #[cfg(windows)]
     {
@@ -25,6 +26,19 @@ fn main() {
             println!("cargo:warning=無法嵌入 exe 圖示 / 版本資訊：{e}");
         }
     }
+}
+
+/// macOS：編譯接收 Finder 開檔 Apple Event 的 Objective-C handler（src/macos_open.m）
+fn compile_macos_open_handler() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=src/macos_open.m");
+    cc::Build::new()
+        .file("src/macos_open.m")
+        .flag("-fobjc-arc")
+        .compile("ry_macos_open");
+    println!("cargo:rustc-link-lib=framework=AppKit");
 }
 
 /// 靜態連結 FFmpeg 後，它用到的 Windows 系統函式庫要由我們自己補連結（vcpkg crate 不會自動帶）。
