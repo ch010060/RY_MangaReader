@@ -19,14 +19,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod avif;
+mod file_info;
+mod jpeg_xl;
 mod reader_layout;
 mod work_completion;
 
+use file_info::{FileInfo, Overlay};
 use work_completion::{
     decode_mark, encode_mark, work_key, FinishAction, ReadingRound, WorkSnapshot,
 };
 
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "avif"];
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "avif", "tif", "tiff", "jxl", "ico",
+];
 const VIDEO_EXTS: &[&str] = &[
     "webm", "flv", "mpg", "mpeg", "mkv", "avi", "wmv", "rmvb", "mp4", "mov",
 ];
@@ -90,7 +95,7 @@ fn shortcut_allowed_while_typing(k: egui::Key) -> bool {
 
 // ───────────────────────── 小工具 ─────────────────────────
 
-/// [video-safety] 診斷用：讀出影片的容器、影格率、時間基準與長度（影片播放時按 I 顯示）
+/// [video-safety] 診斷用：讀出影片的容器、影格率、時間基準與長度（Ctrl/Cmd + I）
 fn probe_video_info(path: &Path) -> Option<String> {
     ffmpeg::init().ok()?;
     let input = ffmpeg::format::input(&path).ok()?;
@@ -170,6 +175,10 @@ fn decode_name(raw: &[u8]) -> String {
 /// 讀取檔案，但不超過指定上限。
 fn read_file_limited_to(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
+    read_file_handle_limited(f, max_bytes)
+}
+
+fn read_file_handle_limited(f: File, max_bytes: u64) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     f.take(max_bytes + 1)
         .read_to_end(&mut buf)
@@ -213,29 +222,72 @@ fn discard_stream_limited<R: Read + ?Sized>(
     }
 }
 
+struct DecodedPicture {
+    image: image::DynamicImage,
+    format: &'static str,
+    preview_only: bool,
+}
+
 /// 自動判斷圖片格式並解碼，同時限制圖片尺寸與記憶體用量。
-fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+fn decode_dynamic(bytes: &[u8]) -> Result<DecodedPicture, String> {
+    use image::{ImageDecoder, ImageFormat};
+
     if avif::is_avif(bytes) {
-        return avif::decode(bytes, MAX_DECODE_PIXELS);
+        return Ok(DecodedPicture {
+            image: avif::decode(bytes, MAX_DECODE_PIXELS)?,
+            format: "AVIF",
+            preview_only: false,
+        });
     }
-    // 先只讀圖片檔頭取得尺寸，太大的圖片不進入解碼
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_dimensions()
-        .map_err(|e| e.to_string())?;
-    if (w as u64) * (h as u64) > MAX_DECODE_PIXELS {
-        return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
+    if jpeg_xl::is_jpeg_xl(bytes) {
+        let (image, preview_only) = jpeg_xl::decode(bytes)?;
+        return Ok(DecodedPicture {
+            image,
+            format: "JPEG XL",
+            preview_only,
+        });
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
+    let format = image::guess_format(bytes).map_err(|error| error.to_string())?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    reader.decode().map_err(|e| e.to_string())
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+        return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|error| error.to_string())?;
+    decoder
+        .set_limits(limits)
+        .map_err(|error| error.to_string())?;
+    let preview_only = format == ImageFormat::Tiff
+        && tiff::decoder::Decoder::new(std::io::Cursor::new(bytes))
+            .map_or(true, |decoder| decoder.more_images());
+    let format = match format {
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Tiff => "TIFF",
+        other => other.extensions_str().first().copied().unwrap_or(""),
+    };
+    let orientation = if format == "TIFF" {
+        Some(decoder.orientation().map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    Ok(DecodedPicture {
+        image,
+        format,
+        preview_only,
+    })
 }
 
 /// 解碼一頁；萬一解碼器遇到損毀的檔案而 panic，只當成這一頁讀取失敗，不讓整個程式當掉
@@ -246,27 +298,38 @@ fn safe_decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
 
 struct DecodedPage {
     frames: Vec<(egui::ColorImage, Duration)>,
+    file_info: FileInfo,
+    preview_only: bool,
     /// 尺寸超過貼圖上限時，仍以縮小前的尺寸計算固定倍率。
     original_size: Option<egui::Vec2>,
 }
 
 /// 解出一頁的所有畫格：一般圖片只有一格；多畫格的 GIF 會回傳整段動畫
 fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
-    let animated = if bytes.starts_with(b"GIF8") {
-        decode_gif_frames(bytes)
+    let (animation, format) = if bytes.starts_with(b"GIF8") {
+        (decode_gif_frames(bytes), "GIF")
     } else if bytes.get(8..12) == Some(b"WEBP") {
-        decode_webp_frames(bytes)
+        (decode_webp_frames(bytes), "WebP")
     } else {
-        None
+        (None, "")
     };
-    if let Some(frames) = animated {
+    if let Some(frames) = animation {
         return Ok(DecodedPage {
             frames,
+            file_info: FileInfo {
+                image_format: Some(format),
+                ..FileInfo::default()
+            },
+            preview_only: false,
             original_size: None,
         });
     }
 
-    let img = decode_dynamic(bytes)?;
+    let DecodedPicture {
+        image: img,
+        format,
+        preview_only,
+    } = decode_dynamic(bytes)?;
     let (img, original_size) = if img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE
     {
         let original_size = egui::vec2(img.width() as f32, img.height() as f32);
@@ -286,6 +349,11 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
     let frame = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Ok(DecodedPage {
         frames: vec![(frame, Duration::ZERO)],
+        file_info: FileInfo {
+            image_format: Some(format),
+            ..FileInfo::default()
+        },
+        preview_only,
         original_size,
     })
 }
@@ -397,6 +465,8 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, Duration)>>
 /// 一頁的內容：一般圖片只有 1 個畫格，GIF 動畫有多個
 struct PageImage {
     frames: Vec<(egui::TextureHandle, Duration)>,
+    file_info: FileInfo,
+    preview_only: bool,
     original_size: Option<egui::Vec2>,
     duration: Duration,
     /// 所有畫格的貼圖約佔多少記憶體（寬 × 高 × 4）
@@ -447,7 +517,10 @@ enum Slot {
 
 /// 頁面內容的來源。讀檔 / 解壓縮一律交給背景執行緒，主執行緒（畫面）不碰磁碟，翻頁才不會卡
 enum PageSource {
-    File(PathBuf),
+    File {
+        path: PathBuf,
+        extracted: bool,
+    },
     ZipEntry {
         path: PathBuf,
         index: usize,
@@ -471,7 +544,10 @@ struct PageResult {
 }
 
 /// 從 ZIP 讀出一個檔案，同時限制實際讀取量
-fn read_zip_file(archive: &mut zip::ZipArchive<File>, idx: usize) -> Result<Vec<u8>, String> {
+fn read_zip_file(
+    archive: &mut zip::ZipArchive<File>,
+    idx: usize,
+) -> Result<(Vec<u8>, Option<zip::DateTime>), String> {
     let mut f = archive.by_index(idx).map_err(|e| e.to_string())?;
     let cap = f.size().min(64 << 20) as usize;
     let mut buf = Vec::with_capacity(cap);
@@ -483,17 +559,30 @@ fn read_zip_file(archive: &mut zip::ZipArchive<File>, idx: usize) -> Result<Vec<
     if buf.len() as u64 > MAX_ENTRY_BYTES {
         return Err("這個檔案解壓縮後太大，已略過".to_string());
     }
-    Ok(buf)
+    Ok((buf, f.last_modified()))
 }
 
 /// 背景執行緒用：每次自己開一個 ZIP 把手（不和畫面共用，也不長期占著檔案，關書後不會鎖住壓縮檔）
-fn load_page_bytes(source: PageSource) -> Result<Vec<u8>, String> {
+fn load_page_bytes(source: PageSource) -> Result<(Vec<u8>, Option<chrono::NaiveDateTime>), String> {
     match source {
-        PageSource::File(path) => read_file_limited(&path),
+        PageSource::File { path, extracted } => {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            let modified = if extracted {
+                None
+            } else {
+                file.metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .map(file_info::local_time)
+            };
+            let bytes = read_file_handle_limited(file, MAX_ENTRY_BYTES)?;
+            Ok((bytes, modified))
+        }
         PageSource::ZipEntry { path, index } => {
             let file = File::open(&path).map_err(|e| e.to_string())?;
             let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
             read_zip_file(&mut archive, index)
+                .map(|(bytes, modified)| (bytes, modified.and_then(file_info::zip_time)))
         }
         PageSource::PdfPage { .. } => Err("內部錯誤：PDF 頁面需直接繪製".to_string()),
     }
@@ -539,12 +628,17 @@ fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
             .unwrap_or_else(|_| Err("PDF 頁面損毀，繪製時發生錯誤".to_string()))
             .map(|image| DecodedPage {
                 frames: vec![(image, Duration::ZERO)],
+                file_info: FileInfo::default(),
+                preview_only: false,
                 original_size: None,
             })
         }
         other => {
-            let bytes = load_page_bytes(other)?;
-            safe_decode_page(&bytes)
+            let (bytes, modified) = load_page_bytes(other)?;
+            let mut page = safe_decode_page(&bytes)?;
+            page.file_info.bytes = Some(bytes.len() as u64);
+            page.file_info.modified = modified;
+            Ok(page)
         }
     }
 }
@@ -1673,7 +1767,10 @@ impl Book {
             Book::Folder { files } | Book::Extracted { files, .. } => files
                 .get(i)
                 .cloned()
-                .map(PageSource::File)
+                .map(|path| PageSource::File {
+                    path,
+                    extracted: matches!(self, Book::Extracted { .. }),
+                })
                 .ok_or_else(|| "頁碼超出範圍".to_string()),
             Book::Zip { entries, .. } => {
                 let (index, _) = entries.get(i).ok_or_else(|| "頁碼超出範圍".to_string())?;
@@ -1701,7 +1798,7 @@ impl Book {
             Book::Extracted { files, .. } => read_file_limited(&files[i]),
             Book::Zip {
                 archive, entries, ..
-            } => read_zip_file(archive, entries[i].0),
+            } => read_zip_file(archive, entries[i].0).map(|(bytes, _)| bytes),
             Book::Pdf { .. } => Err("PDF 頁面不是圖片檔案".to_string()),
         }
     }
@@ -2194,7 +2291,9 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
             None => return None,
         }
     };
-    decode_dynamic(&bytes).ok().map(thumbnail_color)
+    decode_dynamic(&bytes)
+        .ok()
+        .map(|picture| thumbnail_color(picture.image))
 }
 
 fn thumbnail_color(img: image::DynamicImage) -> egui::ColorImage {
@@ -2428,6 +2527,28 @@ impl TreeNode {
             children: None,
         }
     }
+
+    fn prune_recycled(nodes: &mut Vec<Self>, name: &std::ffi::OsStr) {
+        nodes.retain_mut(|node| {
+            // The same folder can appear under a drive and under a shortcut root.
+            if node
+                .path
+                .file_name()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+                && path_is_missing(&node.path)
+            {
+                return false;
+            }
+            if let Some(children) = &mut node.children {
+                Self::prune_recycled(children, name);
+            }
+            true
+        });
+    }
+}
+
+fn path_is_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(windows)]
@@ -2455,6 +2576,38 @@ fn load_subdirs(dir: &Path) -> Vec<TreeNode> {
         .unwrap_or_default();
     v.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     v
+}
+
+#[cfg(test)]
+#[test]
+fn recycled_folder_disappears_from_cached_tree_roots() {
+    let fixture = tempfile::tempdir().unwrap();
+    let library = fixture.path().join("library");
+    let recycled = library.join("01-book");
+    let next = library.join("02-book");
+    let same_name = next.join("01-book");
+    std::fs::create_dir_all(&recycled).unwrap();
+    std::fs::create_dir_all(&same_name).unwrap();
+
+    let mut roots = Vec::new();
+    for label in ["drive", "shortcut"] {
+        let mut root = TreeNode::new(label.to_owned(), library.clone());
+        let mut children = load_subdirs(&library);
+        children[1].children = Some(load_subdirs(&next));
+        assert_eq!(children[0].path, recycled);
+        root.children = Some(children);
+        roots.push(root);
+    }
+    std::fs::rename(&recycled, fixture.path().join("moved")).unwrap();
+
+    TreeNode::prune_recycled(&mut roots, recycled.file_name().unwrap());
+
+    for root in roots {
+        let children = root.children.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].path, next);
+        assert_eq!(children[0].children.as_ref().unwrap()[0].path, same_name);
+    }
 }
 
 fn tree_roots() -> Vec<TreeNode> {
@@ -2809,6 +2962,18 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "滑鼠翻頁按鍵") => "鼠标翻页按键",
         (Language::English, "滑鼠翻頁按鍵") => "Mouse page buttons",
         (Language::Japanese, "滑鼠翻頁按鍵") => "マウスのページ送りボタン",
+        (Language::SimplifiedChinese, "顯示檔案資訊  (I)") => "显示文件信息  (I)",
+        (Language::English, "顯示檔案資訊  (I)") => "Show file info  (I)",
+        (Language::Japanese, "顯示檔案資訊  (I)") => "ファイル情報を表示  (I)",
+        (Language::SimplifiedChinese, "修改時間") => "修改时间",
+        (Language::English, "修改時間") => "Modified",
+        (Language::Japanese, "修改時間") => "更新日時",
+        (Language::SimplifiedChinese, "縮放") => "缩放",
+        (Language::English, "縮放") => "Zoom",
+        (Language::Japanese, "縮放") => "倍率",
+        (Language::SimplifiedChinese, "僅預覽第一張") => "仅预览第一张",
+        (Language::English, "僅預覽第一張") => "First frame only",
+        (Language::Japanese, "僅預覽第一張") => "先頭フレームのみ",
         (Language::SimplifiedChinese, "讀完換作品時") => "读完切换作品时",
         (Language::English, "讀完換作品時") => "After finishing a work",
         (Language::Japanese, "讀完換作品時") => "読了して次の作品へ進むとき",
@@ -3436,6 +3601,7 @@ struct State {
     sort_key: Option<SortKey>,
     sort_asc: Option<bool>,
     show_sidebar: Option<bool>,
+    show_file_info: Option<bool>,
     thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
     tree_expanded: HashSet<String>,
@@ -3503,6 +3669,10 @@ fn write_state_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 }
 
 impl State {
+    fn shows_file_info(&self) -> bool {
+        self.show_file_info.unwrap_or(true)
+    }
+
     fn clear_reading_history(&mut self) {
         self.pos.clear();
         self.read_works.clear();
@@ -3541,6 +3711,7 @@ impl State {
                         }
                     }
                     "spread" => st.spread = v.parse().ok(),
+                    "show_file_info" => st.show_file_info = v.parse().ok(),
                     "rtl" => st.rtl = v.parse().ok(),
                     "mouse_left_button_next" => {
                         st.mouse_left_button_next = v.parse().unwrap_or_default()
@@ -3625,6 +3796,9 @@ impl State {
         }
         if let Some(v) = self.spread {
             out.push_str(&format!("spread\t{v}\n"));
+        }
+        if let Some(v) = self.show_file_info {
+            out.push_str(&format!("show_file_info\t{v}\n"));
         }
         if let Some(v) = self.rtl {
             out.push_str(&format!("rtl\t{v}\n"));
@@ -3958,6 +4132,7 @@ struct App {
     // 閱讀
     book: Option<Book>,
     book_path: Option<PathBuf>,
+    media_file_info: FileInfo,
     reading_round: ReadingRound,
     pending_finish: Option<PendingFinish>,
     recycle_result: Option<Receiver<(PathBuf, Result<(), String>)>>,
@@ -4159,6 +4334,7 @@ impl App {
         let mut app = App {
             book: None,
             book_path: None,
+            media_file_info: FileInfo::default(),
             reading_round: ReadingRound::default(),
             pending_finish: None,
             recycle_result: None,
@@ -4288,6 +4464,7 @@ impl App {
                 player.options.set_audio_volume(self.video_volume);
                 player.start();
                 self.video_player = Some(player);
+                self.media_file_info = FileInfo::from_path(&path);
                 self.book_path = Some(path);
                 self.page = 0;
                 self.saved_page = usize::MAX;
@@ -4475,6 +4652,7 @@ impl App {
         }
         self.book = None;
         self.book_path = None;
+        self.media_file_info = FileInfo::default();
         self.list_seen = usize::MAX;
         self.loading = None;
         self.reset_pages();
@@ -4768,6 +4946,11 @@ impl App {
                 .collect();
             sort_entries(&mut self.folder_media, self.sort);
         }
+        self.media_file_info = if matches!(book, Book::Pdf { .. }) {
+            FileInfo::from_path(&effective)
+        } else {
+            FileInfo::default()
+        };
         self.book = Some(book);
         self.book_path = Some(effective);
         self.page = page;
@@ -4936,6 +5119,8 @@ impl App {
                         .sum();
                     Slot::Ready(PageImage {
                         frames,
+                        file_info: page.file_info,
+                        preview_only: page.preview_only,
                         original_size: page.original_size,
                         duration,
                         bytes,
@@ -5369,7 +5554,14 @@ impl App {
                         self.state.read_works.remove(&path);
                         self.validated_read.remove(&path);
                         self.state.save();
-                        self.refresh();
+                        if let Some(name) = path.file_name() {
+                            TreeNode::prune_recycled(&mut self.tree_roots, name);
+                        }
+                        if self.browse_dir.as_deref().is_some_and(path_is_missing) {
+                            self.go_up_dir();
+                        } else {
+                            self.refresh();
+                        }
                         let message = tr(self.state.language, "已移到回收桶");
                         self.notice = Some((message.to_owned(), Instant::now()));
                     }
@@ -6291,6 +6483,11 @@ impl eframe::App for App {
             || ctx.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let mut close_requested = false;
         let mut finish_action = None;
+        let file_info_before = self.state.shows_file_info();
+        let mut show_file_info = file_info_before;
+        if !typing_in_text && ctx.input(|i| i.events.iter().any(file_info::shortcut)) {
+            show_file_info = !show_file_info;
+        }
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
 
@@ -6364,8 +6561,8 @@ impl eframe::App for App {
         }
 
         if self.video_player.is_some() {
-            // [video-safety] I：顯示影片資訊（診斷用）
-            if key(egui::Key::I) {
+            // [video-safety] Ctrl/Cmd + I：顯示影片診斷資訊。
+            if key(egui::Key::I) && ctx.input(|i| i.modifiers.ctrl || i.modifiers.command) {
                 if let Some(path) = self.book_path.clone() {
                     let text =
                         probe_video_info(&path).unwrap_or_else(|| "讀不到影片資訊".to_string());
@@ -6576,7 +6773,13 @@ impl eframe::App for App {
                 .join("-");
             let name = vis.first().map(|&i| book.name(i)).unwrap_or_default();
             if self.status.is_empty() {
-                format!("{label} / {len}　{name}")
+                if vis.iter().any(|page| {
+                    matches!(self.cache.get(page), Some(Slot::Ready(image)) if image.preview_only)
+                }) {
+                    format!("{label} / {len}　{name}　{}", tr(self.state.language, "僅預覽第一張"))
+                } else {
+                    format!("{label} / {len}　{name}")
+                }
             } else {
                 format!(
                     "{}　（{label} / {len}）",
@@ -6732,6 +6935,7 @@ impl eframe::App for App {
                             self.state.show_sidebar = Some(self.show_sidebar);
                             self.state.save();
                         }
+                        ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
                         ui.separator();
                         ui.checkbox(&mut self.spread, tr(lang, "雙頁並排  (S)"));
                         ui.checkbox(&mut self.cover_alone, tr(lang, "封面單獨顯示  (C)"));
@@ -7221,6 +7425,11 @@ impl eframe::App for App {
         let has_book = self.book.is_some();
         let mut nav: Option<Nav> = None;
         let mut presented = Vec::new();
+        if show_file_info != file_info_before {
+            self.state.show_file_info = Some(show_file_info);
+            self.state.save();
+        }
+        let show_file_info = self.fullscreen && show_file_info;
 
         let mut video_panicked = false; // [video-safety]
         egui::CentralPanel::default()
@@ -7234,6 +7443,7 @@ impl eframe::App for App {
                 }
 
                 if let Some(player) = self.video_player.as_mut() {
+                    let panel = ui.available_rect_before_wrap();
                     let available = ui.available_size();
                     let aspect = if player.size.y > 0.0 {
                         player.size.x / player.size.y
@@ -7254,6 +7464,23 @@ impl eframe::App for App {
                             }
                         }
                     });
+                    if show_file_info {
+                        if let Some(name) = self.book_path.as_deref().and_then(Path::file_name) {
+                            Overlay {
+                                name: &name.to_string_lossy(),
+                                page: None,
+                                file: self.media_file_info,
+                                dimensions: Some(player.size),
+                                zoom: None,
+                            }
+                            .paint(
+                                ui.painter(),
+                                panel,
+                                false,
+                                self.state.language,
+                            );
+                        }
+                    }
                     // 滑鼠滾輪調整音量：往上滾加大、往下滾減小（每個滾輪刻度約 5%）
                     if ui.ui_contains_pointer() {
                         let wheel = ui.input(|i| i.raw_scroll_delta.y);
@@ -7390,13 +7617,63 @@ impl eframe::App for App {
                     });
                     restore_ui_style(ui, previous_style);
                 }
+                if show_file_info && !pending {
+                    if let Some(book) = &self.book {
+                        let pdf_name = self.book_path.as_deref().and_then(Path::file_name);
+                        for (side, (page, texture, original_size)) in frames
+                            .iter()
+                            .filter(|(page, _, _)| presented.contains(page))
+                            .enumerate()
+                        {
+                            let right = side == 1;
+                            let mut area = panel;
+                            if presented.len() > 1 {
+                                if right {
+                                    area.min.x = panel.center().x;
+                                } else {
+                                    area.max.x = panel.center().x;
+                                }
+                            }
+                            let name = book.name(*page);
+                            let overlay = if matches!(book, Book::Pdf { .. }) {
+                                Overlay {
+                                    name: pdf_name.and_then(|name| name.to_str()).unwrap_or(&name),
+                                    page: Some((*page, book.len())),
+                                    file: self.media_file_info,
+                                    dimensions: None,
+                                    zoom: None,
+                                }
+                            } else {
+                                let Some(Slot::Ready(image)) = self.cache.get(page) else {
+                                    continue;
+                                };
+                                let size = original_size.unwrap_or_else(|| texture.size_vec2());
+                                let shown_width =
+                                    fit.page_size(texture.size_vec2(), *original_size).x * scale;
+                                Overlay {
+                                    name: &name,
+                                    page: Some((*page, book.len())),
+                                    file: image.file_info,
+                                    dimensions: Some(size),
+                                    zoom: Some(shown_width / size.x),
+                                }
+                            };
+                            overlay.paint(ui.painter(), area, right, self.state.language);
+                        }
+                    }
+                }
             });
 
         if pending || ctx.input(|i| i.viewport().minimized == Some(true)) {
             // The previous view may be drawn while the new pages are still loading.
             presented.clear();
         }
-        self.reading_round.presented(self.page, &presented);
+        if self.reading_round.is_tracking() {
+            let read_pages: Vec<_> = presented.iter().copied().filter(|page| {
+                matches!(self.cache.get(page), Some(Slot::Ready(image)) if !image.preview_only)
+            }).collect();
+            self.reading_round.presented(self.page, &read_pages);
+        }
         if !errors.is_empty()
             && self
                 .pending_finish
@@ -7505,15 +7782,15 @@ impl eframe::App for App {
         }
 
         if want_open_file {
+            let extensions: Vec<_> = ARCHIVE_EXTS
+                .iter()
+                .chain(IMAGE_EXTS)
+                .chain(VIDEO_EXTS)
+                .copied()
+                .chain(std::iter::once("pdf"))
+                .collect();
             if let Some(p) = rfd::FileDialog::new()
-                .add_filter(
-                    tr(self.state.language, "漫畫 / 圖片 / 影片"),
-                    &[
-                        "zip", "cbz", "rar", "cbr", "7z", "cb7", "jpg", "jpeg", "png", "gif",
-                        "bmp", "webp", "avif", "pdf", "webm", "flv", "mpg", "mpeg", "mkv", "avi",
-                        "wmv", "rmvb", "mp4", "mov",
-                    ],
-                )
+                .add_filter(tr(self.state.language, "漫畫 / 圖片 / 影片"), &extensions)
                 .pick_file()
             {
                 self.open_path(p);

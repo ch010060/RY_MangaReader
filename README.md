@@ -9,7 +9,7 @@ It supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (LGPL build) 
 
 ## 功能特色
 
-- 支援 JPG、PNG、GIF、BMP、WebP 與靜態 AVIF 圖片。
+- 支援 JPEG（.jpg、.jpeg、.jpe、.jfif）、PNG、GIF、BMP、WebP、AVIF、TIFF（.tif、.tiff）、JPEG XL（.jxl）與 ICO 圖片。
 - 支援 PDF 閱讀，逐頁繪製並提供縮圖預覽。
 - 支援 WebM、FLV、MPG/MPEG、MKV、AVI、WMV、RMVB、MP4、MOV 等影片格式（使用 FFmpeg 解碼）。
 - 支援資料夾、ZIP / CBZ、RAR / CBR、7z / CB7。
@@ -97,6 +97,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 | `C` | 封面單獨顯示開關；雙頁模式時封面獨立顯示，旁側補白頁 |
 | `1` / `2` / `3` | 符合視窗 / 符合寬度 / 原始大小 |
 | `F11` | 全螢幕 |
+| `I` | 開啟／關閉全螢幕檔案資訊，設定會記住 |
 | `Ctrl + Cmd + F`（macOS） | 全螢幕（Mac 鍵盤的 F11 預設為媒體鍵或「顯示桌面」） |
 | `Ctrl + O` | 開啟檔案 |
 | `P` | 開啟圖片、壓縮檔或資料夾後：自動播放 / 暫停 / 繼續（正向）。反向播放時按下會切換為正向播放 |
@@ -119,6 +120,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 
 ### 其他閱讀行為
 
+- 「檢視 → 顯示檔案資訊」預設開啟。全螢幕閱讀時會顯示頁碼、檔名和可取得的檔案資訊。圖片顯示原始像素尺寸與當前倍率，雙頁各自顯示。影片的詳細診斷可用 `Ctrl + I`（macOS 可用 `Cmd + I`）。
 - 橫向頁面（寬大於高）會自動單獨顯示。
 - 閱讀進度、上次瀏覽的資料夾、雙頁模式、封面顯示、雙頁排列方向、滑鼠翻頁按鍵、縮放及排序設定都會記錄。
 
@@ -167,6 +169,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 - GIF 動畫會自動播放，翻頁時從頭播放。
 - 為避免耗盡記憶體，畫格過多或尺寸過大的 GIF 只會播放前面一段，最多約 300 格。
 - GIF 與動態 WebP 支援動畫播放。
+- 多頁 TIFF 和動畫 JPEG XL 目前可預覽第一張，這類檔案所在的作品不會觸發讀完後的標記或回收。
 - 自動播放會等目前頁面的動畫播放完畢後再切換。
 - 縮圖中的動畫只顯示第一格。
 
@@ -278,7 +281,7 @@ cargo install cargo-about
 主要第三方套件包括：
 
 - **GUI**：egui、eframe
-- **圖片**：image
+- **圖片**：image、jxl-oxide（JPEG XL）
 - **壓縮檔**：zip、unrar、sevenz-rust2
 - **檔案選擇**：rfd
 - **日期與編碼**：chrono、encoding_rs
