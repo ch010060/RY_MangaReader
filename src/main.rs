@@ -33,7 +33,7 @@ const MAX_TEXTURE_SIDE: u32 = 4096;
 const CACHE_RADIUS: usize = 3;
 /// 頁面貼圖的記憶體預算（位元組）。超過時從離目前頁面最遠的開始丟，避免一堆大圖 / 大型動畫把記憶體吃光
 const MAX_CACHE_BYTES: usize = 768 << 20;
-/// 縮圖等待佇列最多放幾個工作（只留最新要求的，也就是畫面上現在看得到的）
+/// 依此限制背景預載量，畫面上看得到的縮圖仍全部排入佇列。
 const THUMB_QUEUE_MAX: usize = 400;
 /// GIF 動畫最多解出幾個畫格 / 總像素（避免超大動畫吃光記憶體，超過就只取前面一段）
 const MAX_ANIM_FRAMES: usize = 300;
@@ -1673,57 +1673,81 @@ impl Book {
 
 // ───────────────────────── 縮圖（背景執行緒） ─────────────────────────
 
-/// 後進先出的工作佇列：最新要求的（也就是畫面上現在看得到的）縮圖先處理，
-/// 快速捲動時不會把時間浪費在早就捲過去的項目上
-struct JobQueue<T> {
-    items: Mutex<Vec<T>>,
+#[derive(Default)]
+struct ThumbQueueState {
+    items: Vec<ThumbJob>,
+    window: std::ops::Range<usize>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct ThumbQueue {
+    state: Mutex<ThumbQueueState>,
     wake: std::sync::Condvar,
 }
 
-impl<T> JobQueue<T> {
-    fn new() -> Self {
-        JobQueue {
-            items: Mutex::new(Vec::new()),
-            wake: std::sync::Condvar::new(),
+impl ThumbQueue {
+    /// 可見區之後緊接預載範圍，兩者共用同一個檔案排序順序。
+    fn schedule(
+        &self,
+        generation: u64,
+        window: std::ops::Range<usize>,
+        jobs: Vec<ThumbJob>,
+    ) -> Vec<ThumbJob> {
+        let Ok(mut state) = self.state.lock() else {
+            return jobs;
+        };
+        if state.generation == generation && state.window == window && jobs.is_empty() {
+            return Vec::new();
         }
-    }
-
-    /// 放入工作；超過 cap 時丟掉最舊的並回傳，讓呼叫端知道哪些沒被處理
-    fn push(&self, jobs: impl IntoIterator<Item = T>, cap: usize) -> Vec<T> {
-        let mut dropped = Vec::new();
-        if let Ok(mut g) = self.items.lock() {
-            g.extend(jobs);
-            if g.len() > cap {
-                let extra = g.len() - cap;
-                dropped = g.drain(..extra).collect();
-            }
-        }
+        let dropped = state
+            .items
+            .extract_if(.., |job| {
+                job.gen != generation || !window.contains(&job.index)
+            })
+            .collect();
+        state.generation = generation;
+        state.window = window;
+        state.items.extend(jobs);
+        state.items.sort_unstable_by_key(|job| job.index);
         self.wake.notify_all();
         dropped
     }
 
-    fn retry(&self, job: T) {
-        if let Ok(mut g) = self.items.lock() {
-            // 放回已取出的工作，保留捲動後新加入的縮圖優先權。
-            g.insert(0, job);
-            self.wake.notify_all();
+    fn retry(&self, job: &ThumbJob) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.generation != job.gen || !state.window.contains(&job.index) {
+            return false;
         }
+        let position = state
+            .items
+            .partition_point(|queued| queued.index < job.index);
+        state.items.insert(
+            position,
+            ThumbJob {
+                parallel: false,
+                ..job.clone()
+            },
+        );
+        self.wake.notify_all();
+        true
     }
 
     fn clear(&self) {
-        if let Ok(mut g) = self.items.lock() {
-            g.clear();
+        if let Ok(mut state) = self.state.lock() {
+            *state = ThumbQueueState::default();
         }
     }
 
-    /// 取出最新的一個工作；沒有的話就等
-    fn pop(&self, accept: impl Fn(&T) -> bool) -> Option<T> {
-        let mut g = self.items.lock().ok()?;
+    fn pop(&self, accept: impl Fn(&ThumbJob) -> bool) -> Option<ThumbJob> {
+        let mut state = self.state.lock().ok()?;
         loop {
-            if let Some(index) = g.iter().rposition(&accept) {
-                return Some(g.remove(index));
+            if let Some(index) = state.items.iter().position(&accept) {
+                return Some(state.items.remove(index));
             }
-            g = self.wake.wait(g).ok()?;
+            state = self.wake.wait(state).ok()?;
         }
     }
 }
@@ -1752,9 +1776,11 @@ fn first_image_in_dir(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+#[derive(Clone)]
 struct ThumbJob {
     path: PathBuf,
     gen: u64,
+    index: usize,
     parallel: bool,
 }
 
@@ -1762,6 +1788,7 @@ struct ThumbResult {
     path: PathBuf,
     gen: u64,
     image: Option<egui::ColorImage>,
+    cancelled: bool,
 }
 
 enum Thumb {
@@ -2201,8 +2228,8 @@ fn spawn_thumb_workers(
     gen: Arc<AtomicU64>,
     disk_cache: ThumbnailDiskCache,
     workers: usize,
-) -> (Arc<JobQueue<ThumbJob>>, Receiver<ThumbResult>) {
-    let queue: Arc<JobQueue<ThumbJob>> = Arc::new(JobQueue::new());
+) -> (Arc<ThumbQueue>, Receiver<ThumbResult>) {
+    let queue = Arc::new(ThumbQueue::default());
     let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
     for index in 0..workers {
         let limited = index >= THUMB_GENERAL_WORKERS;
@@ -2234,19 +2261,15 @@ fn spawn_thumb_workers(
                 })
             })
             .unwrap_or(None);
-            if limited && image.is_none() {
-                if job.gen == gen.load(SeqCst) {
-                    queue.retry(ThumbJob {
-                        parallel: false,
-                        ..job
-                    });
-                }
+            let cancelled = limited && image.is_none();
+            if cancelled && queue.retry(&job) {
                 continue;
             }
             let sent = res_tx.send(ThumbResult {
                 path: job.path,
                 gen: job.gen,
                 image,
+                cancelled,
             });
             if sent.is_err() {
                 return;
@@ -2261,19 +2284,55 @@ fn spawn_thumb_workers(
 mod thumbnail_tests {
     use super::*;
 
+    fn job(index: usize, parallel: bool) -> ThumbJob {
+        ThumbJob {
+            path: PathBuf::from(index.to_string()),
+            gen: 1,
+            index,
+            parallel,
+        }
+    }
+
+    #[test]
+    fn large_thumbnail_retry_stays_ahead_of_later_files() {
+        let queue = ThumbQueue::default();
+        queue.schedule(1, 1..4, vec![job(1, true), job(2, true), job(3, false)]);
+        let first = queue.pop(|job| job.parallel).unwrap();
+        assert_eq!(first.index, 1);
+
+        assert!(queue.retry(&first));
+
+        let next = queue.pop(|_| true).unwrap();
+        assert_eq!(next.index, 1);
+        assert!(!next.parallel);
+    }
+
     #[test]
     fn limited_workers_leave_other_jobs_and_retries_to_general_workers() {
-        let queue = JobQueue::new();
-        assert!(queue
-            .push([("small", true), ("archive", false)], 3)
-            .is_empty());
-        let (job, _) = queue.pop(|(_, parallel)| *parallel).unwrap();
-        assert_eq!(job, "small");
-        queue.retry((job, false));
-        queue.push([("new", true)], 3);
-        assert_eq!(queue.pop(|(_, parallel)| *parallel), Some(("new", true)));
-        assert_eq!(queue.pop(|_| true), Some(("archive", false)));
-        assert_eq!(queue.pop(|_| true), Some(("small", false)));
+        let queue = ThumbQueue::default();
+        queue.schedule(1, 0..3, vec![job(0, false), job(1, true), job(2, true)]);
+        let small = queue.pop(|job| job.parallel).unwrap();
+        assert_eq!(small.index, 1);
+        assert!(queue.retry(&small));
+        assert_eq!(queue.pop(|job| job.parallel).unwrap().index, 2);
+        assert_eq!(queue.pop(|_| true).unwrap().index, 0);
+        assert_eq!(queue.pop(|_| true).unwrap().index, 1);
+    }
+
+    #[test]
+    fn scrolling_drops_old_work_and_keeps_later_files_in_order() {
+        let queue = ThumbQueue::default();
+        queue.schedule(1, 0..4, (0..4).map(|index| job(index, true)).collect());
+        let in_flight = queue.pop(|_| true).unwrap();
+
+        let dropped = queue.schedule(1, 2..6, vec![job(4, true), job(5, true)]);
+
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].index, 1);
+        assert!(!queue.retry(&in_flight));
+        for index in 2..6 {
+            assert_eq!(queue.pop(|_| true).unwrap().index, index);
+        }
     }
 
     #[test]
@@ -3559,7 +3618,7 @@ struct App {
     tree_roots: Vec<TreeNode>,
     thumbs: HashMap<PathBuf, Thumb>,
     thumb_gen: Arc<AtomicU64>,
-    job_queue: Arc<JobQueue<ThumbJob>>,
+    job_queue: Arc<ThumbQueue>,
     res_rx: Receiver<ThumbResult>,
     selected_thumb: Option<usize>,
     search_query: String,
@@ -4095,6 +4154,10 @@ impl App {
         // 排序可能改變目前頁面索引，讓自動播放重新以新順序完整計時。
         self.playback_due = None;
         self.playback_key = None;
+        self.thumb_gen.fetch_add(1, SeqCst);
+        self.job_queue.clear();
+        self.thumbs
+            .retain(|_, thumb| !matches!(thumb, Thumb::Pending));
         sort_entries(&mut self.entries, self.sort);
         self.selected_thumb = None;
         // 開著資料夾時，頁面順序跟著排序走，並停留在原本那張
@@ -4341,6 +4404,10 @@ impl App {
                 Ok(res) => {
                     got += 1;
                     if res.gen != cur {
+                        continue;
+                    }
+                    if res.cancelled {
+                        self.thumbs.remove(&res.path);
                         continue;
                     }
                     let thumb = match res.image {
@@ -4812,6 +4879,41 @@ impl App {
 
     // ── 右側：縮圖瀏覽 ──
 
+    fn schedule_thumbnails(&mut self, visible: std::ops::Range<usize>) {
+        let lookahead = visible
+            .len()
+            .min(THUMB_QUEUE_MAX.saturating_sub(visible.len()));
+        let window = visible.start..(visible.end + lookahead).min(self.entries.len());
+        let gen = self.thumb_gen.load(SeqCst);
+        let mut jobs = Vec::new();
+        for index in window.clone() {
+            let entry = &self.entries[index];
+            if self.thumbs.contains_key(&entry.path) {
+                continue;
+            }
+            self.thumbs.insert(entry.path.clone(), Thumb::Pending);
+            jobs.push(ThumbJob {
+                path: entry.path.clone(),
+                gen,
+                index,
+                parallel: entry.kind == EntryKind::Image,
+            });
+        }
+
+        for dropped in self.job_queue.schedule(gen, window.clone(), jobs) {
+            self.thumbs.remove(&dropped.path);
+        }
+
+        if self.thumbs.len() > THUMB_CACHE_MAX {
+            let keep: HashSet<_> = self.entries[window]
+                .iter()
+                .map(|entry| &entry.path)
+                .collect();
+            self.thumbs
+                .retain(|path, thumb| matches!(thumb, Thumb::Pending) || keep.contains(path));
+        }
+    }
+
     fn thumbs_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         let dir_text = self
             .browse_dir
@@ -4846,8 +4948,6 @@ impl App {
         let n = self.entries.len();
         let rows = n.div_ceil(cols);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        let mut visible: Vec<PathBuf> = Vec::new();
-        let mut new_jobs: Vec<ThumbJob> = Vec::new();
 
         let previous_style = apply_page_scrollbar_style(ui);
         egui::ScrollArea::vertical()
@@ -4875,6 +4975,7 @@ impl App {
                 }
                 let first = (viewport.min.y / cell_h).floor().max(0.0) as usize;
                 let last = ((viewport.max.y / cell_h).ceil().max(0.0) as usize).min(rows);
+                self.schedule_thumbnails((first * cols).min(n)..(last * cols).min(n));
                 let painter = ui.painter().clone();
                 let mut expanded_label: Option<(usize, egui::Rect, String, EntryKind)> = None;
 
@@ -4889,17 +4990,6 @@ impl App {
                             egui::vec2(cell_w, cell_h),
                         );
                         let path = self.entries[idx].path.clone();
-
-                        // 第一次看到才請背景執行緒產生縮圖
-                        if !self.thumbs.contains_key(&path) {
-                            self.thumbs.insert(path.clone(), Thumb::Pending);
-                            new_jobs.push(ThumbJob {
-                                path: path.clone(),
-                                gen: self.thumb_gen.load(SeqCst),
-                                parallel: self.entries[idx].kind == EntryKind::Image,
-                            });
-                        }
-                        visible.push(path.clone());
 
                         let resp =
                             ui.interact(cell, ui.id().with(("thumb", idx)), egui::Sense::click());
@@ -5023,22 +5113,6 @@ impl App {
                 }
             });
         restore_ui_style(ui, previous_style);
-
-        // 這一幀新要求的縮圖：越靠近畫面左上角的越先處理（佇列後進先出，所以倒著放入）
-        if !new_jobs.is_empty() {
-            for dropped in self
-                .job_queue
-                .push(new_jobs.into_iter().rev(), THUMB_QUEUE_MAX)
-            {
-                // 等太久被丟掉的，下次看到時再重新要求
-                self.thumbs.remove(&dropped.path);
-            }
-        }
-
-        if self.thumbs.len() > THUMB_CACHE_MAX {
-            let keep: HashSet<&PathBuf> = visible.iter().collect();
-            self.thumbs.retain(|k, _| keep.contains(k));
-        }
     }
 
     // ── 左側：檔案清單 ──
