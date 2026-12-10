@@ -453,4 +453,23 @@ mod tests {
         fs::create_dir(work.join(".nested")).unwrap();
         assert!(WorkSnapshot::capture(&work, EntryKind::Folder, false).is_none());
     }
+
+    #[test]
+    fn next_leaf_folder_can_be_read_without_a_source_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("page.png"), b"fixture").unwrap();
+        fs::write(dir.path().join("bonus.mp4"), b"fixture").unwrap();
+        let (book, path, _) = crate::Book::open(
+            dir.path(),
+            crate::SortSpec {
+                key: crate::SortKey::Name,
+                asc: true,
+            },
+        )
+        .unwrap();
+        assert!(WorkSnapshot::capture(&path, EntryKind::Folder, true).is_none());
+        assert!(book.can_finish_previous_work(&path, false));
+        fs::create_dir(dir.path().join(".nested")).unwrap();
+        assert!(!book.can_finish_previous_work(&path, false));
+    }
 }

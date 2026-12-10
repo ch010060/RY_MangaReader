@@ -1509,6 +1509,26 @@ fn extract_archive(
 }
 
 impl Book {
+    fn can_finish_previous_work(&self, path: &Path, has_snapshot: bool) -> bool {
+        match self {
+            Book::Folder { .. } => {
+                has_snapshot
+                    || std::fs::read_dir(path).is_ok_and(|entries| {
+                        entries.into_iter().all(|entry| {
+                            entry
+                                .and_then(|entry| std::fs::metadata(entry.path()))
+                                .is_ok_and(|meta| !meta.is_dir())
+                        })
+                    })
+            }
+            Book::Zip {
+                skipped_entries, ..
+            } => *skipped_entries == 0,
+            Book::Extracted { single_file, .. } => *single_file,
+            Book::Pdf { .. } => false,
+        }
+    }
+
     /// 回傳 (書, 實際開啟的路徑, 起始頁)。
     /// 如果使用者打開的是單張圖片，會改開它所在的資料夾並跳到那一張。
     fn open(path: &Path, spec: SortSpec) -> Result<(Book, PathBuf, Option<usize>), String> {
@@ -4735,8 +4755,7 @@ impl App {
         self.reading_round = ReadingRound::new(source, len);
         if self.pending_finish.as_ref().is_some_and(|pending| {
             pending.destination != effective
-                || matches!(&book, Book::Pdf { .. })
-                || skipped_entries > 0
+                || !book.can_finish_previous_work(&effective, self.reading_round.source.is_some())
         }) {
             self.pending_finish = None;
         }
@@ -5297,7 +5316,7 @@ impl App {
     }
 
     fn confirm_finish(&mut self, ctx: &egui::Context) {
-        if self.loading.is_some() || self.reading_round.source.is_none() {
+        if self.loading.is_some() {
             return;
         }
         let Some(pending) = self.pending_finish.take() else {
