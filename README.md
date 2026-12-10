@@ -86,7 +86,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 | `Shift + ←` / `Shift + →` | 移動一頁或一組，依單頁 / 雙頁模式而定 |
 | `PageDown` / `PageUp` | 向前 / 向後跳 10 頁；在書內首末頁停止 |
 | `Home` / `End` | 第一頁 / 最後一頁 |
-| 點畫面左 / 右側 | 上一頁 / 下一頁 |
+| 點滑鼠左 / 右鍵 | 上一頁 / 下一頁 |
 | `←` `→` `↑` `↓`（縮圖瀏覽時） | 移動選取項目，並自動捲動 |
 | `Enter`（縮圖瀏覽時） | 開啟選取的檔案 |
 | `Home` / `End`（縮圖瀏覽時） | 選取第一個 / 最後一個項目 |
@@ -97,6 +97,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 | `C` | 封面單獨顯示開關；雙頁模式時封面獨立顯示，旁側補白頁 |
 | `1` / `2` / `3` | 符合視窗 / 符合寬度 / 原始大小 |
 | `F11` | 全螢幕 |
+| `Ctrl + Cmd + F`（macOS） | 全螢幕（Mac 鍵盤的 F11 預設為媒體鍵或「顯示桌面」） |
 | `Ctrl + O` | 開啟檔案 |
 | `P` | 開啟圖片、壓縮檔或資料夾後：自動播放 / 暫停 / 繼續（正向）。反向播放時按下會切換為正向播放 |
 | `Ctrl + P` | 反向自動播放 / 暫停 / 繼續。正向播放時按下會切換為反向播放 |
@@ -200,6 +201,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 
 - 需求：Xcode Command Line Tools、Rust，以及 Homebrew 套件 `cmake`、`meson`、`ninja`、`nasm`、`pkgconf`。
 - FFmpeg 7.1.5 由 `release/` 內的原始碼包編譯為靜態 LGPL 版本，與 Windows 相同未啟用 GPL、nonfree 及 version3。
+- 可從 Finder 雙擊或「打開檔案的應用程式」開啟檔案。
 - 與 Windows 的差異：目前未啟用硬體解碼（VideoToolbox）。
 - 建置與打包：`./package-macos-arm64.sh`，輸出 `dist/macos/RY_MangaReader.app`。
 

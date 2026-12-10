@@ -84,7 +84,7 @@ When a file is opened, the right side switches to the reading or video playback 
 | `Shift + ←` / `Shift + →` | Move one page or one spread, depending on the current viewing mode |
 | `PageDown` / `PageUp` | Move forward / backward by 10 pages; stops at the first or last page |
 | `Home` / `End` | First page / last page |
-| Click the left / right side of the viewing area | Previous page / next page |
+| Click the left / right mouse button | Previous page / next page |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
 | `Enter` (thumbnail browsing) | Open the selected file |
 | `Home` / `End` (thumbnail browsing) | Select the first / last item |
@@ -95,6 +95,7 @@ When a file is opened, the right side switches to the reading or video playback 
 | `C` | Toggle separate cover display; in double-page mode, the cover is displayed alone with a blank page beside it |
 | `1` / `2` / `3` | Fit to window / fit to width / original size |
 | `F11` | Toggle fullscreen |
+| `Ctrl + Cmd + F` (macOS) | Toggle fullscreen (on Mac keyboards, F11 is a media key or Show Desktop by default) |
 | `Ctrl + O` | Open file |
 | `P` | After opening an image, archive, or folder: start / pause / resume forward slideshow. If reverse playback is active, pressing `P` switches to forward playback |
 | `Ctrl + P` | Start / pause / resume reverse slideshow. If forward playback is active, pressing `Ctrl + P` switches to reverse playback |
@@ -197,6 +198,7 @@ For complete build instructions, see `BUILDING.md`.
 
 - Requirements: Xcode Command Line Tools, Rust, and the Homebrew packages `cmake`, `meson`, `ninja`, `nasm`, and `pkgconf`.
 - FFmpeg 7.1.5 is compiled from the source bundle in `release/` as a static LGPL build. As on Windows, GPL, nonfree, and version3 components are disabled.
+- Files can be opened from Finder by double-clicking or with **Open With**.
 - Difference from Windows: hardware decoding (VideoToolbox) is not enabled yet.
 - Build and package: `./package-macos-arm64.sh`, which produces `dist/macos/RY_MangaReader.app`.
 
