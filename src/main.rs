@@ -2768,6 +2768,27 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "雙頁由右至左排列  (R)") => "双页从右向左排列  (R)",
         (Language::English, "雙頁由右至左排列  (R)") => "Right-to-left Spread  (R)",
         (Language::Japanese, "雙頁由右至左排列  (R)") => "見開きを右から左に配置  (R)",
+        (Language::SimplifiedChinese, "滑鼠翻頁按鍵") => "鼠标翻页按键",
+        (Language::English, "滑鼠翻頁按鍵") => "Mouse page buttons",
+        (Language::Japanese, "滑鼠翻頁按鍵") => "マウスのページ送りボタン",
+        (Language::SimplifiedChinese, "左鍵上一頁、右鍵下一頁") => {
+            "左键上一页、右键下一页"
+        }
+        (Language::English, "左鍵上一頁、右鍵下一頁") => {
+            "Left: previous page, right: next page"
+        }
+        (Language::Japanese, "左鍵上一頁、右鍵下一頁") => {
+            "左クリックで前のページ、右クリックで次のページ"
+        }
+        (Language::SimplifiedChinese, "左鍵下一頁、右鍵上一頁") => {
+            "左键下一页、右键上一页"
+        }
+        (Language::English, "左鍵下一頁、右鍵上一頁") => {
+            "Left: next page, right: previous page"
+        }
+        (Language::Japanese, "左鍵下一頁、右鍵上一頁") => {
+            "左クリックで次のページ、右クリックで前のページ"
+        }
         (Language::SimplifiedChinese, "全螢幕  (F11)") => "全屏  (F11)",
         (Language::English, "全螢幕  (F11)") => "Fullscreen  (F11)",
         (Language::Japanese, "全螢幕  (F11)") => "全画面表示  (F11)",
@@ -3345,6 +3366,7 @@ struct State {
     pos: HashMap<String, usize>,
     spread: Option<bool>,
     rtl: Option<bool>,
+    mouse_left_button_next: bool,
     cover_alone: Option<bool>,
     fit: Option<Fit>,
     sort_key: Option<SortKey>,
@@ -3449,6 +3471,9 @@ impl State {
                     "dir" => st.last_dir = Some(v.to_string()),
                     "spread" => st.spread = v.parse().ok(),
                     "rtl" => st.rtl = v.parse().ok(),
+                    "mouse_left_button_next" => {
+                        st.mouse_left_button_next = v.parse().unwrap_or_default()
+                    }
                     "cover_alone" => st.cover_alone = v.parse().ok(),
                     "fit" => {
                         st.fit = match v {
@@ -3527,6 +3552,10 @@ impl State {
         if let Some(v) = self.rtl {
             out.push_str(&format!("rtl\t{v}\n"));
         }
+        out.push_str(&format!(
+            "mouse_left_button_next\t{}\n",
+            self.mouse_left_button_next
+        ));
         if let Some(v) = self.cover_alone {
             out.push_str(&format!("cover_alone\t{v}\n"));
         }
@@ -3729,9 +3758,58 @@ mod zoom_tests {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Nav {
-    Left,
-    Right,
+    Previous,
+    Next,
+}
+
+fn mouse_page_nav(left_clicked: bool, right_clicked: bool, left_button_next: bool) -> Option<Nav> {
+    let left_button = match (left_clicked, right_clicked) {
+        (_, true) => false,
+        (true, false) => true,
+        (false, false) => return None,
+    };
+    Some(if left_button == left_button_next {
+        Nav::Next
+    } else {
+        Nav::Previous
+    })
+}
+
+#[cfg(test)]
+mod mouse_page_tests {
+    use super::*;
+
+    #[test]
+    fn mouse_mapping_defaults_and_restores_independently_of_spread_order() {
+        let old_state = State::from_text("rtl\ttrue\n");
+        assert!(!old_state.mouse_left_button_next);
+        assert_eq!(
+            mouse_page_nav(true, false, old_state.mouse_left_button_next),
+            Some(Nav::Previous)
+        );
+        assert_eq!(
+            mouse_page_nav(false, true, old_state.mouse_left_button_next),
+            Some(Nav::Next)
+        );
+        assert_eq!(
+            mouse_page_nav(false, false, old_state.mouse_left_button_next),
+            None
+        );
+
+        let reversed = State::from_text("rtl\ttrue\nmouse_left_button_next\ttrue\n");
+        let restored = State::from_text(&reversed.to_text());
+        assert_eq!(restored.rtl, Some(true));
+        assert_eq!(
+            mouse_page_nav(true, false, restored.mouse_left_button_next),
+            Some(Nav::Next)
+        );
+        assert_eq!(
+            mouse_page_nav(false, true, restored.mouse_left_button_next),
+            Some(Nav::Previous)
+        );
+    }
 }
 
 /// 切換到相鄰來源時指定開啟頁面。
@@ -6328,6 +6406,28 @@ impl eframe::App for App {
                         ui.checkbox(&mut self.cover_alone, tr(lang, "封面單獨顯示  (C)"));
                         ui.checkbox(&mut self.rtl, tr(lang, "雙頁由右至左排列  (R)"));
                         ui.separator();
+                        ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
+                            let previous = self.state.mouse_left_button_next;
+                            for (left_next, label) in [
+                                (false, "左鍵上一頁、右鍵下一頁"),
+                                (true, "左鍵下一頁、右鍵上一頁"),
+                            ] {
+                                if ui
+                                    .radio_value(
+                                        &mut self.state.mouse_left_button_next,
+                                        left_next,
+                                        tr(lang, label),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                }
+                            }
+                            if self.state.mouse_left_button_next != previous {
+                                self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                        });
+                        ui.separator();
                         ui.radio_value(&mut self.fit, Fit::Window, tr(lang, "符合視窗  (1)"));
                         ui.radio_value(&mut self.fit, Fit::Width, tr(lang, "符合寬度  (2)"));
                         ui.radio_value(&mut self.fit, Fit::Original, tr(lang, "原始大小  (3)"));
@@ -6897,12 +6997,7 @@ impl eframe::App for App {
                         )
                     });
                     if pos.is_some_and(|p| panel.contains(p) && rect.contains(p)) {
-                        if left {
-                            nav = Some(Nav::Right);
-                        }
-                        if right {
-                            nav = Some(Nav::Left);
-                        }
+                        nav = mouse_page_nav(left, right, self.state.mouse_left_button_next);
                         if middle {
                             toggle_magnifier = true;
                         }
@@ -6932,12 +7027,11 @@ impl eframe::App for App {
                                 pointer: ctx.input(|i| i.pointer.latest_pos()),
                             },
                         );
-                        if response.clicked_by(egui::PointerButton::Primary) {
-                            nav = Some(Nav::Right);
-                        }
-                        if response.clicked_by(egui::PointerButton::Secondary) {
-                            nav = Some(Nav::Left);
-                        }
+                        nav = mouse_page_nav(
+                            response.clicked_by(egui::PointerButton::Primary),
+                            response.clicked_by(egui::PointerButton::Secondary),
+                            self.state.mouse_left_button_next,
+                        );
                         if response.clicked_by(egui::PointerButton::Middle) {
                             toggle_magnifier = true;
                         }
@@ -6971,11 +7065,11 @@ impl eframe::App for App {
         }
 
         match nav {
-            Some(Nav::Left) => {
+            Some(Nav::Previous) => {
                 self.go_prev(ctx);
                 ctx.request_repaint();
             }
-            Some(Nav::Right) => {
+            Some(Nav::Next) => {
                 self.go_next(ctx);
                 ctx.request_repaint();
             }
