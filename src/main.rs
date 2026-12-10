@@ -234,43 +234,55 @@ fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
 }
 
 /// 解碼一頁；萬一解碼器遇到損毀的檔案而 panic，只當成這一頁讀取失敗，不讓整個程式當掉
-fn safe_decode_page(bytes: &[u8]) -> Result<Vec<(egui::ColorImage, Duration)>, String> {
+fn safe_decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
     std::panic::catch_unwind(|| decode_page(bytes))
         .unwrap_or_else(|_| Err("圖片檔案損毀，解碼時發生錯誤".to_string()))
 }
 
-fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
-    let img = decode_dynamic(bytes)?;
-    let img = if img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE {
-        img.resize(
-            MAX_TEXTURE_SIDE,
-            MAX_TEXTURE_SIDE,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        img
-    };
-    let rgba = img.into_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        size,
-        rgba.as_raw(),
-    ))
+struct DecodedPage {
+    frames: Vec<(egui::ColorImage, Duration)>,
+    /// 尺寸超過貼圖上限時，仍以縮小前的尺寸計算固定倍率。
+    original_size: Option<egui::Vec2>,
 }
 
 /// 解出一頁的所有畫格：一般圖片只有一格；多畫格的 GIF 會回傳整段動畫
-fn decode_page(bytes: &[u8]) -> Result<Vec<(egui::ColorImage, Duration)>, String> {
-    if bytes.starts_with(b"GIF8") {
-        if let Some(frames) = decode_gif_frames(bytes) {
-            return Ok(frames);
-        }
+fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
+    let animated = if bytes.starts_with(b"GIF8") {
+        decode_gif_frames(bytes)
+    } else if bytes.get(8..12) == Some(b"WEBP") {
+        decode_webp_frames(bytes)
+    } else {
+        None
+    };
+    if let Some(frames) = animated {
+        return Ok(DecodedPage {
+            frames,
+            original_size: None,
+        });
     }
-    if bytes.get(8..12) == Some(b"WEBP") {
-        if let Some(frames) = decode_webp_frames(bytes) {
-            return Ok(frames);
-        }
-    }
-    Ok(vec![(decode_image(bytes)?, Duration::ZERO)])
+
+    let img = decode_dynamic(bytes)?;
+    let (img, original_size) = if img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE
+    {
+        let original_size = egui::vec2(img.width() as f32, img.height() as f32);
+        (
+            img.resize(
+                MAX_TEXTURE_SIDE,
+                MAX_TEXTURE_SIDE,
+                image::imageops::FilterType::Triangle,
+            ),
+            Some(original_size),
+        )
+    } else {
+        (img, None)
+    };
+    let rgba = img.into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let frame = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Ok(DecodedPage {
+        frames: vec![(frame, Duration::ZERO)],
+        original_size,
+    })
 }
 
 /// 多畫格 GIF → 每個畫格的圖片與停留時間；單畫格或解不開時回傳 None（改走一般路徑）
@@ -380,6 +392,7 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, Duration)>>
 /// 一頁的內容：一般圖片只有 1 個畫格，GIF 動畫有多個
 struct PageImage {
     frames: Vec<(egui::TextureHandle, Duration)>,
+    original_size: Option<egui::Vec2>,
     duration: Duration,
     /// 所有畫格的貼圖約佔多少記憶體（寬 × 高 × 4）
     bytes: usize,
@@ -449,7 +462,7 @@ struct PageJob {
 struct PageResult {
     gen: u64,
     index: usize,
-    frames: Result<Vec<(egui::ColorImage, Duration)>, String>,
+    page: Result<DecodedPage, String>,
 }
 
 /// 從 ZIP 讀出一個檔案，同時限制實際讀取量
@@ -512,14 +525,17 @@ fn render_pdf_page(
     ))
 }
 
-fn load_page_frames(source: PageSource) -> Result<Vec<(egui::ColorImage, Duration)>, String> {
+fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
     match source {
         PageSource::PdfPage { pdf, index } => {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_pdf_page(&pdf, index, MAX_TEXTURE_SIDE)
             }))
             .unwrap_or_else(|_| Err("PDF 頁面損毀，繪製時發生錯誤".to_string()))
-            .map(|image| vec![(image, Duration::ZERO)])
+            .map(|image| DecodedPage {
+                frames: vec![(image, Duration::ZERO)],
+                original_size: None,
+            })
         }
         other => {
             let bytes = load_page_bytes(other)?;
@@ -559,11 +575,11 @@ fn spawn_page_workers(
             if job.index.abs_diff(view_page.load(SeqCst)) > CACHE_RADIUS + 2 {
                 continue; // 使用者已經翻得很遠，這頁不用解了
             }
-            let frames = load_page_frames(job.source);
+            let page = load_page_frames(job.source);
             let sent = res_tx.send(PageResult {
                 gen: job.gen,
                 index: job.index,
-                frames,
+                page,
             });
             if sent.is_err() {
                 return;
@@ -2764,6 +2780,12 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "原始大小  (3)") => "原始大小  (3)",
         (Language::English, "原始大小  (3)") => "Original Size  (3)",
         (Language::Japanese, "原始大小  (3)") => "原寸大  (3)",
+        (Language::SimplifiedChinese, "固定縮放比例") => "固定缩放比例",
+        (Language::English, "固定縮放比例") => "Fixed Zoom",
+        (Language::Japanese, "固定縮放比例") => "倍率を固定",
+        (Language::SimplifiedChinese, "100%（重設倍率）") => "100%（重置倍率）",
+        (Language::English, "100%（重設倍率）") => "100% (Reset Zoom)",
+        (Language::Japanese, "100%（重設倍率）") => "100%（倍率をリセット）",
         (Language::SimplifiedChinese, "依檔名") => "按文件名",
         (Language::English, "依檔名") => "By Name",
         (Language::Japanese, "依檔名") => "名前順",
@@ -3433,7 +3455,11 @@ impl State {
                             "window" => Some(Fit::Window),
                             "width" => Some(Fit::Width),
                             "original" => Some(Fit::Original),
-                            _ => None,
+                            _ => v
+                                .strip_prefix("fixed:")
+                                .and_then(|percent| percent.parse().ok())
+                                .filter(|percent| FIXED_ZOOM_PRESETS.contains(percent))
+                                .map(Fit::Fixed),
                         }
                     }
                     "sort_key" => {
@@ -3506,9 +3532,10 @@ impl State {
         }
         if let Some(v) = self.fit {
             let value = match v {
-                Fit::Window => "window",
-                Fit::Width => "width",
-                Fit::Original => "original",
+                Fit::Window => "window".to_owned(),
+                Fit::Width => "width".to_owned(),
+                Fit::Original => "original".to_owned(),
+                Fit::Fixed(percent) => format!("fixed:{percent}"),
             };
             out.push_str(&format!("fit\t{value}\n"));
         }
@@ -3551,11 +3578,155 @@ impl State {
 
 // ───────────────────────── 應用程式 ─────────────────────────
 
+const FIXED_ZOOM_PRESETS: [u16; 10] = [50, 75, 90, 100, 110, 120, 125, 150, 175, 200];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fit {
     Window,
     Width,
     Original,
+    Fixed(u16),
+}
+
+impl Fit {
+    fn page_size(self, texture_size: egui::Vec2, original_size: Option<egui::Vec2>) -> egui::Vec2 {
+        match self {
+            Self::Fixed(_) => original_size.unwrap_or(texture_size),
+            _ => texture_size,
+        }
+    }
+
+    fn scale(self, viewport: egui::Vec2, content: egui::Vec2) -> f32 {
+        match self {
+            Self::Window => (viewport.x / content.x).min(viewport.y / content.y),
+            Self::Width => viewport.x / content.x,
+            Self::Original => 1.0,
+            Self::Fixed(percent) => f32::from(percent) / 100.0,
+        }
+    }
+
+    fn step_fixed(self, displayed_scale: f32, zoom_in: bool) -> Self {
+        let percent = match self {
+            Self::Fixed(percent) => f32::from(percent),
+            _ => displayed_scale * 100.0,
+        };
+        let next = if zoom_in {
+            FIXED_ZOOM_PRESETS
+                .iter()
+                .find(|&&preset| f32::from(preset) > percent)
+        } else {
+            FIXED_ZOOM_PRESETS
+                .iter()
+                .rev()
+                .find(|&&preset| f32::from(preset) < percent)
+        };
+        next.map_or(self, |&preset| Self::Fixed(preset))
+    }
+}
+
+fn reader_zoom_wheel(input: &egui::InputState, panel: egui::Rect) -> f32 {
+    if !input
+        .pointer
+        .hover_pos()
+        .is_some_and(|pos| panel.contains(pos))
+    {
+        return 0.0;
+    }
+    input
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } if modifiers.ctrl && !modifiers.shift => Some(delta.y),
+            _ => None,
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_zoom_round_trips_through_settings() {
+        let state = State::from_text("fit\tfixed:120\n");
+        assert!(state.fit == Some(Fit::Fixed(120)));
+        assert!(state.to_text().lines().any(|line| line == "fit\tfixed:120"));
+        assert!(State::from_text("fit\tfixed:999\n").fit.is_none());
+        assert!(State::from_text("fit\twidth\n").fit == Some(Fit::Width));
+    }
+
+    #[test]
+    fn fixed_scale_ignores_viewport_and_page_group_dimensions() {
+        let fit = Fit::Fixed(120);
+        for (viewport, content) in [
+            (egui::vec2(800.0, 600.0), egui::vec2(500.0, 700.0)),
+            (egui::vec2(800.0, 600.0), egui::vec2(1000.0, 900.0)),
+            (egui::vec2(1024.0, 768.0), egui::vec2(1700.0, 900.0)),
+        ] {
+            assert_eq!(fit.scale(viewport, content), 1.2);
+        }
+    }
+
+    #[test]
+    fn fixed_zoom_uses_original_dimensions_for_a_downscaled_texture() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4200, 20))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let page = decode_page(png.get_ref()).unwrap();
+        let [width, height] = page.frames[0].0.size;
+        assert_eq!(width, MAX_TEXTURE_SIDE as usize);
+        let texture_size = egui::vec2(width as f32, height as f32);
+        assert_eq!(
+            Fit::Fixed(120).page_size(texture_size, page.original_size),
+            egui::vec2(4200.0, 20.0),
+        );
+        assert_eq!(
+            Fit::Original.page_size(texture_size, page.original_size),
+            texture_size
+        );
+    }
+
+    #[test]
+    fn wheel_steps_to_the_next_preset_in_either_direction() {
+        assert!(Fit::Fixed(120).step_fixed(1.2, true) == Fit::Fixed(125));
+        assert!(Fit::Fixed(120).step_fixed(1.2, false) == Fit::Fixed(110));
+        assert!(Fit::Window.step_fixed(0.83, true) == Fit::Fixed(90));
+        assert!(Fit::Width.step_fixed(0.83, false) == Fit::Fixed(75));
+        assert!(Fit::Fixed(200).step_fixed(2.0, true) == Fit::Fixed(200));
+        assert!(Fit::Fixed(50).step_fixed(0.5, false) == Fit::Fixed(50));
+    }
+
+    #[test]
+    fn only_control_wheel_over_the_reader_changes_zoom() {
+        let ctx = egui::Context::default();
+        let panel = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 100.0));
+        for (pointer, modifiers, expected) in [
+            (egui::pos2(20.0, 20.0), egui::Modifiers::CTRL, 1.0),
+            (egui::pos2(20.0, 20.0), egui::Modifiers::NONE, 0.0),
+            (egui::pos2(2.0, 2.0), egui::Modifiers::CTRL, 0.0),
+        ] {
+            let events = vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(ctx.input(|input| reader_zoom_wheel(input, panel)), expected);
+                },
+            );
+        }
+    }
 }
 
 enum Nav {
@@ -3691,7 +3862,7 @@ struct App {
     page_rx: Receiver<PageResult>,
     page_gen: Arc<AtomicU64>,
     view_page: Arc<AtomicUsize>,
-    last_view: Vec<(egui::TextureHandle, egui::Vec2)>,
+    last_view: Vec<(egui::TextureHandle, Option<egui::Vec2>)>,
     // 獨立影片播放器；不放進 Book，避免沿用圖片翻頁與動畫控制。
     video_player: Option<egui_video::Player>,
     audio_device: Option<egui_video::AudioDevice>,
@@ -4498,9 +4669,10 @@ impl App {
                 continue;
             }
             let index = res.index;
-            let slot = match res.frames {
-                Ok(frames) if !frames.is_empty() => {
-                    let frames: Vec<(egui::TextureHandle, Duration)> = frames
+            let slot = match res.page {
+                Ok(page) if !page.frames.is_empty() => {
+                    let frames: Vec<(egui::TextureHandle, Duration)> = page
+                        .frames
                         .into_iter()
                         .enumerate()
                         .map(|(n, (img, delay))| {
@@ -4522,6 +4694,7 @@ impl App {
                         .sum();
                     Slot::Ready(PageImage {
                         frames,
+                        original_size: page.original_size,
                         duration,
                         bytes,
                     })
@@ -5921,7 +6094,7 @@ impl eframe::App for App {
         } else {
             vis.clone()
         };
-        let mut imgs: Vec<(egui::TextureId, egui::Vec2)> = Vec::new();
+        let mut frames = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         // 換頁時，GIF 動畫從頭開始播
         if self.page != self.anim_page {
@@ -5946,7 +6119,7 @@ impl eframe::App for App {
                 Some(Slot::Ready(p)) => {
                     let looping = !matches!(self.playback, Playback::Forward | Playback::Reverse);
                     let (tex, next) = p.frame_at(self.anim_start.elapsed(), looping);
-                    imgs.push((tex.id(), tex.size_vec2()));
+                    frames.push((tex.clone(), p.original_size));
                     if let Some(d) = next {
                         repaint_in = Some(match repaint_in {
                             Some(x) if x < d => x,
@@ -5966,21 +6139,9 @@ impl eframe::App for App {
         }
         // 還有頁面在背景解碼：先繼續顯示上一個畫面，避免空白或閃爍
         if pending && errors.is_empty() {
-            imgs = self.last_view.iter().map(|(t, sz)| (t.id(), *sz)).collect();
-        } else if errors.is_empty() && !imgs.is_empty() {
-            let elapsed = self.anim_start.elapsed();
-            self.last_view = order
-                .iter()
-                .filter_map(|i| match self.cache.get(i) {
-                    Some(Slot::Ready(p)) => {
-                        let looping =
-                            !matches!(self.playback, Playback::Forward | Playback::Reverse);
-                        let (tex, _) = p.frame_at(elapsed, looping);
-                        Some((tex.clone(), tex.size_vec2()))
-                    }
-                    _ => None,
-                })
-                .collect();
+            frames.clone_from(&self.last_view);
+        } else if errors.is_empty() && !frames.is_empty() {
+            self.last_view.clone_from(&frames);
         }
 
         // ── 視窗標題 ──
@@ -6170,6 +6331,26 @@ impl eframe::App for App {
                         ui.radio_value(&mut self.fit, Fit::Window, tr(lang, "符合視窗  (1)"));
                         ui.radio_value(&mut self.fit, Fit::Width, tr(lang, "符合寬度  (2)"));
                         ui.radio_value(&mut self.fit, Fit::Original, tr(lang, "原始大小  (3)"));
+                        let fixed_zoom = tr(lang, "固定縮放比例");
+                        let label = match self.fit {
+                            Fit::Fixed(percent) => format!("{fixed_zoom} ({percent}%)"),
+                            _ => fixed_zoom.to_owned(),
+                        };
+                        ui.menu_button(label, |ui| {
+                            for percent in FIXED_ZOOM_PRESETS {
+                                let label = if percent == 100 {
+                                    tr(lang, "100%（重設倍率）").to_owned()
+                                } else {
+                                    format!("{percent}%")
+                                };
+                                if ui
+                                    .radio_value(&mut self.fit, Fit::Fixed(percent), label)
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         ui.separator();
                         ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
                             let previous = self.state.thumbnail_workers;
@@ -6587,7 +6768,6 @@ impl eframe::App for App {
         }
 
         // ── 中央顯示區 ──
-        let fit = self.fit;
         let reset_scroll = self.page != self.last_scroll_page;
         self.last_scroll_page = self.page;
         let has_book = self.book.is_some();
@@ -6649,7 +6829,7 @@ impl eframe::App for App {
 
                 let panel = ui.available_rect_before_wrap();
 
-                if imgs.is_empty() {
+                if frames.is_empty() {
                     ui.centered_and_justified(|ui| {
                         if !errors.is_empty() {
                             ui.label(errors.join("\n"));
@@ -6662,21 +6842,37 @@ impl eframe::App for App {
                     return;
                 }
 
+                let wheel_zoom = ctx.input(|input| reader_zoom_wheel(input, panel));
                 let spread_enabled = self.spread;
                 let cover_blank =
-                    spread_enabled && self.cover_alone && self.page == 0 && imgs.len() == 1;
-                let total_w: f32 = imgs.iter().map(|(_, s)| s.x).sum::<f32>()
-                    + if cover_blank {
-                        imgs.first().map(|(_, size)| size.x).unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                let max_h = imgs.iter().map(|(_, s)| s.y).fold(0.0f32, f32::max);
-                let scale = match fit {
-                    Fit::Window => (panel.width() / total_w).min(panel.height() / max_h),
-                    Fit::Width => panel.width() / total_w,
-                    Fit::Original => 1.0,
+                    spread_enabled && self.cover_alone && self.page == 0 && frames.len() == 1;
+                let page_sizes = |fit: Fit| {
+                    frames.iter().map(move |(texture, original_size)| {
+                        (
+                            texture.id(),
+                            fit.page_size(texture.size_vec2(), *original_size),
+                        )
+                    })
                 };
+                let content_size = |fit| {
+                    let mut size = egui::Vec2::ZERO;
+                    for (_, page) in page_sizes(fit) {
+                        size.x += page.x;
+                        size.y = size.y.max(page.y);
+                    }
+                    if cover_blank {
+                        size.x *= 2.0;
+                    }
+                    size
+                };
+                if wheel_zoom != 0.0 {
+                    let current_scale = self.fit.scale(panel.size(), content_size(Fit::Fixed(100)));
+                    self.fit = self.fit.step_fixed(current_scale, wheel_zoom > 0.0);
+                }
+                let fit = self.fit;
+                let imgs: Vec<_> = page_sizes(fit).collect();
+                let content = content_size(fit);
+                let scale = fit.scale(panel.size(), content);
 
                 if fit == Fit::Window {
                     let (rect, _) = ui.allocate_exact_size(panel.size(), egui::Sense::click());
@@ -6718,11 +6914,12 @@ impl eframe::App for App {
                     }
                     let previous_style = apply_page_scrollbar_style(ui);
                     area.show(ui, |ui| {
+                        let viewport = ui.available_size();
                         let size = egui::vec2(
-                            (total_w * scale).max(panel.width()),
-                            (max_h * scale).max(panel.height()),
+                            (content.x * scale).max(viewport.x),
+                            (content.y * scale).max(viewport.y),
                         );
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
                         paint_pages(
                             ui.painter(),
                             rect,
@@ -6735,24 +6932,14 @@ impl eframe::App for App {
                                 pointer: ctx.input(|i| i.pointer.latest_pos()),
                             },
                         );
-                        let (pos, left, middle, right) = ctx.input(|i| {
-                            (
-                                i.pointer.latest_pos(),
-                                i.pointer.button_clicked(egui::PointerButton::Primary),
-                                i.pointer.button_clicked(egui::PointerButton::Middle),
-                                i.pointer.button_clicked(egui::PointerButton::Secondary),
-                            )
-                        });
-                        if pos.is_some_and(|p| panel.contains(p) && rect.contains(p)) {
-                            if left {
-                                nav = Some(Nav::Right);
-                            }
-                            if right {
-                                nav = Some(Nav::Left);
-                            }
-                            if middle {
-                                toggle_magnifier = true;
-                            }
+                        if response.clicked_by(egui::PointerButton::Primary) {
+                            nav = Some(Nav::Right);
+                        }
+                        if response.clicked_by(egui::PointerButton::Secondary) {
+                            nav = Some(Nav::Left);
+                        }
+                        if response.clicked_by(egui::PointerButton::Middle) {
+                            toggle_magnifier = true;
                         }
                     });
                     restore_ui_style(ui, previous_style);

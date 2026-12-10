@@ -235,11 +235,10 @@ mod tests {
         };
         for path in [&image_path, &cbz_path] {
             let (book, opened_path, _) = Book::open(path, sort).unwrap();
-            let frames =
-                load_page_frames(book.page_source(0, Some(&opened_path)).unwrap()).unwrap();
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].0.size, [8, 6]);
-            assert_eq!(frames[0].1, Duration::ZERO);
+            let page = load_page_frames(book.page_source(0, Some(&opened_path)).unwrap()).unwrap();
+            assert_eq!(page.frames.len(), 1);
+            assert_eq!(page.frames[0].0.size, [8, 6]);
+            assert_eq!(page.frames[0].1, Duration::ZERO);
             assert_eq!(make_thumb(path).unwrap().pixels[0].a(), 128);
         }
     }
