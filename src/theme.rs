@@ -34,7 +34,7 @@ pub(crate) const ACCENT_SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(56
 
 #[inline]
 pub(crate) fn accent_soft() -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(79, 140, 255, 42)
+    egui::Color32::from_rgba_unmultiplied(79, 140, 255, 26)
 }
 
 #[inline]

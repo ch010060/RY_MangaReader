@@ -6321,7 +6321,7 @@ impl App {
             ],
             egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
         );
-        ui.add_space(2.0);
+        ui.add_space(6.0);
 
         if self.entries.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -6692,37 +6692,164 @@ impl App {
         painter.galley(text_origin, galley, color);
     }
 
-    fn file_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
-        ui.horizontal(|ui| {
-            let clear_width = if self.search_query.is_empty() {
-                0.0
-            } else {
-                ui.spacing().interact_size.x + ui.spacing().item_spacing.x
-            };
-            let search_width = (ui.available_width() - clear_width).max(48.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .id(egui::Id::new(SEARCH_BOX_ID))
-                    .hint_text(tr(self.state.language, "搜尋檔案…"))
-                    .desired_width(search_width)
-                    .clip_text(true),
-            );
-            if !self.search_query.is_empty() && ui.small_button("×").clicked() {
-                self.search_query.clear();
+    fn filtered_dir_indices(&self) -> Vec<usize> {
+        let query = self.search_query.trim().to_lowercase();
+        if query.is_empty() {
+            return (0..self.entries.len()).collect();
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.name.to_lowercase().contains(&query).then_some(i))
+            .collect()
+    }
+
+    fn filtered_archive_indices(&mut self) -> Vec<usize> {
+        let n = self.book_len();
+        let query = self.search_query.trim().to_lowercase();
+        if query.is_empty() {
+            // 沒有搜尋條件：不必比對檔名（壓縮檔可能有上萬張，每一幀都複製字串、轉小寫比對很浪費）
+            return (0..n).collect();
+        }
+        let book_id = self.page_gen.load(SeqCst);
+        if let Some((q, g, v)) = &self.archive_filter {
+            if *g == book_id && *q == query {
+                return v.clone();
             }
-        });
+        }
+        let found: Vec<usize> = match self.book.as_ref() {
+            Some(b) => (0..n)
+                .filter(|&i| b.name(i).to_lowercase().contains(&query))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.archive_filter = Some((query, book_id, found.clone()));
+        found
+    }
+
+    fn file_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         let in_archive = matches!(
             self.book,
             Some(Book::Zip { .. }) | Some(Book::Extracted { .. })
         );
+        let total_items = if in_archive {
+            self.book_len()
+        } else {
+            self.entries.len()
+        };
+        let mut filtered = if in_archive {
+            self.filtered_archive_indices()
+        } else {
+            self.filtered_dir_indices()
+        };
+
+        let search_id = egui::Id::new(SEARCH_BOX_ID);
+        let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
+        let has_query = !self.search_query.is_empty();
+        let has_trimmed_query = !self.search_query.trim().is_empty();
+        let count_text = has_trimmed_query.then(|| format!("{}/{}", filtered.len(), total_items));
+
+        let mut query_changed = false;
+        egui::Frame::none()
+            .fill(theme::SURFACE_INPUT)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if search_focused {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER_CONTROL
+                },
+            ))
+            .rounding(egui::Rounding::same(theme::ROUNDING_CONTROL))
+            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
+                    icons::paint_control_icon(
+                        ui.painter(),
+                        icon_rect,
+                        icons::ControlIcon::Magnifier,
+                        if search_focused {
+                            theme::ACCENT_TEXT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    );
+
+                    let avail = ui.available_width();
+                    let clear_reserve = if has_query { 22.0 } else { 0.0 };
+                    let count_galley = count_text.as_ref().map(|text| {
+                        ui.painter().layout_no_wrap(
+                            text.clone(),
+                            egui::FontId::monospace(11.0),
+                            theme::TEXT_MUTED,
+                        )
+                    });
+                    let count_w = count_galley
+                        .as_ref()
+                        .map_or(0.0, |g| g.size().x.ceil() + 4.0);
+                    let show_count =
+                        count_galley.is_some() && avail - clear_reserve - count_w >= 64.0;
+                    let right_reserve = clear_reserve + if show_count { count_w } else { 0.0 };
+                    let edit_width = (avail - right_reserve).max(40.0);
+
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .frame(false)
+                            .id(search_id)
+                            .hint_text(tr(self.state.language, "搜尋檔案…"))
+                            .desired_width(edit_width)
+                            .clip_text(true),
+                    );
+                    query_changed |= edit_resp.changed();
+
+                    if show_count {
+                        if let Some(galley) = count_galley {
+                            ui.label(galley);
+                        }
+                    }
+                    if has_query {
+                        let clear_resp = ui.add_sized(
+                            egui::vec2(18.0, 18.0),
+                            egui::Button::new(
+                                egui::RichText::new("×")
+                                    .size(13.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .frame(false),
+                        );
+                        icons::show_control_keyboard_focus(
+                            ui,
+                            &clear_resp,
+                            theme::ROUNDING_CONTROL,
+                        );
+                        if clear_resp.clicked() {
+                            self.search_query.clear();
+                            query_changed = true;
+                        }
+                    }
+                });
+            });
+
+        if query_changed {
+            ui.ctx().request_repaint();
+            filtered = if in_archive {
+                self.filtered_archive_indices()
+            } else {
+                self.filtered_dir_indices()
+            };
+        }
+
         if in_archive {
             ui.label(
                 egui::RichText::new(tr(self.state.language, "壓縮檔內容（點選跳到該頁）"))
                     .color(theme::TEXT_SECONDARY),
             );
-            self.archive_list_ui(ui, actions);
+            self.archive_list_ui(ui, &filtered, actions);
         } else {
-            self.dir_list_ui(ui, actions);
+            self.dir_list_ui(ui, &filtered, actions);
         }
     }
 
@@ -6741,20 +6868,20 @@ impl App {
             let painter = ui.painter();
             if selected {
                 painter.rect_filled(rect, theme::ROUNDING_CONTROL, theme::accent_soft());
-                painter.rect_stroke(
-                    rect,
-                    theme::ROUNDING_CONTROL,
-                    egui::Stroke::new(1.0_f32, theme::accent_border()),
+                let indicator = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 1.0, rect.top() + 3.0),
+                    egui::pos2(rect.left() + 4.0, rect.bottom() - 3.0),
                 );
+                painter.rect_filled(indicator, 1.5, theme::ACCENT);
             } else if response.hovered() {
                 painter.rect_filled(rect, theme::ROUNDING_CONTROL, theme::SURFACE_HOVER);
             }
             let icon_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 14.0, rect.center().y),
+                egui::pos2(rect.left() + 16.0, rect.center().y),
                 egui::vec2(16.0, 16.0),
             );
             icons::paint_entry_icon(painter, icon_rect, kind);
-            let text_left = rect.left() + 26.0;
+            let text_left = rect.left() + 28.0;
             let max_text_w = (rect.right() - text_left - 6.0).max(12.0);
             let color = if selected {
                 egui::Color32::WHITE
@@ -6777,22 +6904,13 @@ impl App {
     }
 
     /// 目前資料夾裡的圖片 / 壓縮檔 / 子資料夾
-    fn dir_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    fn dir_list_ui(&mut self, ui: &mut egui::Ui, filtered: &[usize], actions: &mut Vec<UiAction>) {
         let parent = self
             .browse_dir
             .as_ref()
             .and_then(|d| d.parent().map(|p| p.to_path_buf()));
         let has_parent = parent.is_some();
         let offset = has_parent as usize;
-        let query = self.search_query.trim().to_lowercase();
-        let filtered: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                (query.is_empty() || e.name.to_lowercase().contains(&query)).then_some(i)
-            })
-            .collect();
         let total = filtered.len() + offset;
         let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(24.0);
         let current_file: Option<PathBuf> = match (&self.book, &self.book_path) {
@@ -6882,32 +7000,12 @@ impl App {
     }
 
     /// 目前開啟的壓縮檔裡的檔案
-    fn archive_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
-        let n = self.book_len();
-        let query = self.search_query.trim().to_lowercase();
-        let filtered: Vec<usize> = if query.is_empty() {
-            // 沒有搜尋條件：不必比對檔名（壓縮檔可能有上萬張，每一幀都複製字串、轉小寫比對很浪費）
-            (0..n).collect()
-        } else {
-            let book_id = self.page_gen.load(SeqCst);
-            let cached = match &self.archive_filter {
-                Some((q, g, v)) if *g == book_id && *q == query => Some(v.clone()),
-                _ => None,
-            };
-            match cached {
-                Some(v) => v,
-                None => {
-                    let found: Vec<usize> = match self.book.as_ref() {
-                        Some(b) => (0..n)
-                            .filter(|&i| b.name(i).to_lowercase().contains(&query))
-                            .collect(),
-                        None => Vec::new(),
-                    };
-                    self.archive_filter = Some((query.clone(), book_id, found.clone()));
-                    found
-                }
-            }
-        };
+    fn archive_list_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        filtered: &[usize],
+        actions: &mut Vec<UiAction>,
+    ) {
         let total = filtered.len() + 1; // 第 0 列是「..」
         let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(24.0);
         let visible_page_row = filtered.iter().position(|&i| i == self.page).map(|i| i + 1);
@@ -8527,7 +8625,10 @@ impl eframe::App for App {
                                 }
                             }
 
-                            if !status_text.is_empty() && ui.available_width() > 40.0 {
+                            if !status_text.is_empty() && ui.available_width() > 48.0 {
+                                if self.book.is_some() || browsing {
+                                    ui.add_space(6.0);
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&status_text)
