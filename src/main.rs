@@ -28,6 +28,7 @@ mod jpeg_xl;
 mod page_jump;
 mod quick_preview;
 mod reader_layout;
+mod theme;
 mod work_completion;
 
 use image_display::{AutoTone, Resampler, Resampling, Rotation};
@@ -820,16 +821,7 @@ fn format_video_time(milliseconds: i64) -> String {
 }
 
 fn apply_page_scrollbar_style(ui: &mut egui::Ui) -> Arc<egui::Style> {
-    let previous = ui.style().clone();
-    let style = ui.style_mut();
-    style.spacing.scroll.floating = false;
-    style.spacing.scroll.bar_width = 15.0;
-    style.spacing.scroll.foreground_color = false;
-    style.visuals.extreme_bg_color = egui::Color32::from_gray(70);
-    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_gray(125);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_gray(145);
-    style.visuals.widgets.active.bg_fill = egui::Color32::from_gray(160);
-    previous
+    theme::apply_page_scrollbar_style(ui)
 }
 
 fn restore_ui_style(ui: &mut egui::Ui, previous: Arc<egui::Style>) {
@@ -2808,7 +2800,7 @@ fn tree_ui(
                 let label_text = if is_cur {
                     egui::RichText::new(display_name)
                         .strong()
-                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .color(theme::ACCENT_TEXT)
                 } else {
                     egui::RichText::new(display_name)
                 };
@@ -6133,7 +6125,7 @@ impl App {
             .map(|d| d.display().to_string())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(dir_text).color(egui::Color32::LIGHT_GRAY));
+            ui.label(egui::RichText::new(dir_text).color(theme::TEXT_SECONDARY));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(egui::Slider::new(&mut self.thumb_size, 100.0..=240.0).show_value(false));
                 ui.label(tr(self.state.language, "縮圖大小"));
@@ -6272,16 +6264,18 @@ impl App {
                             ui.interact(cell, ui.id().with(("thumb", idx)), egui::Sense::click());
                         let selected = self.selected_thumb == Some(idx);
                         if selected && !compact {
-                            painter.rect_filled(
-                                cell.shrink(2.0),
-                                4.0,
-                                egui::Color32::from_rgb(80, 80, 220),
+                            let card = cell.shrink(2.0);
+                            painter.rect_filled(card, theme::ROUNDING_CARD, theme::accent_soft());
+                            painter.rect_stroke(
+                                card,
+                                theme::ROUNDING_CARD,
+                                egui::Stroke::new(1.5_f32, theme::ACCENT),
                             );
                         } else if resp.hovered() {
                             painter.rect_filled(
                                 cell.shrink(2.0),
-                                4.0,
-                                egui::Color32::from_gray(40),
+                                theme::ROUNDING_CARD,
+                                theme::SURFACE_HOVER,
                             );
                         }
 
@@ -6317,8 +6311,8 @@ impl App {
                                 if !is_folder {
                                     painter.rect_filled(
                                         area.shrink(4.0),
-                                        4.0,
-                                        egui::Color32::from_gray(32),
+                                        theme::ROUNDING_CONTROL,
+                                        theme::SURFACE_CARD,
                                     );
                                     let label = match other {
                                         Some(Thumb::Pending) => "…".to_string(),
@@ -6329,7 +6323,7 @@ impl App {
                                         egui::Align2::CENTER_CENTER,
                                         label,
                                         egui::FontId::proportional(18.0),
-                                        egui::Color32::GRAY,
+                                        theme::TEXT_MUTED,
                                     );
                                 }
                             }
@@ -6366,8 +6360,8 @@ impl App {
                         if compact && selected {
                             painter.rect_stroke(
                                 area.expand(1.0),
-                                2.0,
-                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(98, 137, 255)),
+                                4.0,
+                                egui::Stroke::new(1.5_f32, theme::ACCENT),
                             );
                         }
                         let label_rect = egui::Rect::from_min_max(
@@ -6479,7 +6473,7 @@ impl App {
         if in_archive {
             ui.label(
                 egui::RichText::new(tr(self.state.language, "壓縮檔內容（點選跳到該頁）"))
-                    .color(egui::Color32::LIGHT_GRAY),
+                    .color(theme::TEXT_SECONDARY),
             );
             self.archive_list_ui(ui, actions);
         } else {
@@ -7032,8 +7026,8 @@ fn paint_pages(
                 rotation.paint(painter, page.original, lens, crop);
                 painter.rect_stroke(
                     lens,
-                    2.0,
-                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(50, 130, 255)),
+                    theme::ROUNDING_CONTROL,
+                    egui::Stroke::new(2.0_f32, theme::ACCENT),
                 );
             }
         }
@@ -7595,7 +7589,9 @@ impl eframe::App for App {
 
         if !self.fullscreen {
             // ── 選單列 ──
-            egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+            egui::TopBottomPanel::top("menu")
+                .frame(theme::chrome_bar_frame())
+                .show(ctx, |ui| {
                 if overlay_blocks_input {
                     ui.disable();
                 }
@@ -7968,7 +7964,9 @@ impl eframe::App for App {
             }
 
             // ── 狀態列 / 翻頁按鈕 / 頁碼滑桿 ──
-            egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("status")
+                .frame(theme::chrome_bar_frame())
+                .show(ctx, |ui| {
                 if overlay_blocks_input {
                     ui.disable();
                 }
@@ -8122,7 +8120,7 @@ impl eframe::App for App {
                         );
                         if let Some(error) = &self.playback_error {
                             ui.colored_label(
-                                egui::Color32::LIGHT_RED,
+                                theme::ERROR_FG,
                                 localize_message(self.state.language, error),
                             );
                         }
@@ -8158,6 +8156,7 @@ impl eframe::App for App {
             if self.show_sidebar {
                 let mut save_tree_height = false;
                 egui::SidePanel::left("browser")
+                    .frame(theme::sidebar_frame())
                     .resizable(!preview_open)
                     .default_width(300.0)
                     .min_width(180.0)
@@ -8318,9 +8317,11 @@ impl eframe::App for App {
         let mut video_panicked = false; // [video-safety]
         let mut continuous_failed = false;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none().fill(egui::Color32::from_gray(if browsing { 12 } else { 24 })),
-            )
+            .frame(egui::Frame::none().fill(if browsing {
+                theme::CANVAS_BROWSE
+            } else {
+                theme::CANVAS_READ
+            }))
             .show(ctx, |ui| {
                 if overlay_blocks_input {
                     ui.disable();
@@ -8873,19 +8874,17 @@ fn setup_fonts(ctx: &egui::Context) {
             fonts
                 .font_data
                 .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
-            #[cfg(target_os = "macos")]
+            // Keep proportional CJK+Latin baseline consistent across Windows and macOS.
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "cjk".to_owned());
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("cjk".to_owned());
-            }
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cjk".to_owned());
             ctx.set_fonts(fonts);
             return;
         }
@@ -8974,7 +8973,7 @@ fn main() -> eframe::Result<()> {
             setup_fonts(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             macos_open::set_ctx(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::apply_theme(&cc.egui_ctx);
             Ok(Box::new(App::new(arg, cc.egui_ctx.clone())))
         }),
     )

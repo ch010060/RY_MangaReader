@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::{
-    decode_dynamic, read_file_limited_to, texture_color_image, tr, Language, MAX_ENTRY_BYTES,
+    decode_dynamic, read_file_limited_to, texture_color_image, theme, tr, Language, MAX_ENTRY_BYTES,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -161,7 +161,7 @@ impl QuickPreview {
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
                 let painter = ui.painter();
-                painter.rect_filled(rect, 0.0, egui::Color32::from_gray(12));
+                painter.rect_filled(rect, 0.0, theme::CANVAS_READ);
                 if let Some(texture) = &preview.texture {
                     let size = texture.size_vec2();
                     let scale = (rect.width() / size.x).min(rect.height() / size.y);
@@ -182,7 +182,7 @@ impl QuickPreview {
                         egui::Align2::CENTER_CENTER,
                         tr(lang, message),
                         egui::TextStyle::Body.resolve(ui.style()),
-                        egui::Color32::LIGHT_GRAY,
+                        theme::TEXT_SECONDARY,
                     );
                 }
             });

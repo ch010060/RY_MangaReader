@@ -10,8 +10,8 @@ use std::{
 };
 
 use super::{
-    decode_dynamic, display_name, egui, load_page_bytes, render_pdf_page, thumbnail_color, tr,
-    Book, Language, PageSource, THUMB_GEN_SIDE,
+    decode_dynamic, display_name, egui, load_page_bytes, render_pdf_page, theme, thumbnail_color,
+    tr, Book, Language, PageSource, THUMB_GEN_SIDE,
 };
 
 const THUMB_ROW_HEIGHT: f32 = 142.0;
@@ -277,12 +277,15 @@ impl ContinuousToc {
             egui::vec2(row.width().min(124.0), row.height() - 2.0),
         );
         let painter = ui.painter();
-        let visuals = &ui.visuals().selection;
         if selected {
-            painter.rect_filled(card, 4.0, visuals.bg_fill);
-            painter.rect_stroke(card, 4.0, visuals.stroke);
+            painter.rect_filled(card, 6.0, theme::accent_soft());
+            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.5, theme::ACCENT));
         } else if response.hovered() || response.has_focus() {
-            painter.rect_filled(card, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            painter.rect_filled(card, 6.0, theme::SURFACE_HOVER);
+            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.0, theme::BORDER_CONTROL));
+        } else {
+            painter.rect_filled(card, 6.0, theme::SURFACE_CARD);
+            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
         }
         let preview = egui::Rect::from_center_size(
             egui::pos2(card.center().x, card.top() + 60.0),
@@ -298,17 +301,17 @@ impl ContinuousToc {
                 egui::Color32::WHITE,
             );
         } else {
-            painter.rect_filled(preview, 2.0, ui.visuals().faint_bg_color);
+            painter.rect_filled(preview, 4.0, theme::CANVAS_READ);
         }
         painter.text(
             egui::pos2(card.center().x, card.bottom() - 10.0),
             egui::Align2::CENTER_CENTER,
             page + 1,
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(12.5),
             if selected {
-                visuals.stroke.color
+                theme::ACCENT_TEXT
             } else {
-                ui.visuals().text_color()
+                theme::TEXT_SECONDARY
             },
         );
         response
