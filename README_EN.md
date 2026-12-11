@@ -15,6 +15,7 @@ RY MangaReader supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (
 - Sort files by name, type, or modification date, in ascending or descending order.
 - Automatically saves settings and reading progress.
 - Supports single-page and double-page viewing, separate cover display, and left-to-right / right-to-left page arrangement.
+- Supports [continuous vertical scrolling](#continuous-vertical-scroll) with a page sidebar that follows the current page.
 - Supports image viewing and animated GIF / animated WebP playback.
 - Supports video playback, volume control, seeking, and fast forward / rewind.
 
@@ -81,10 +82,12 @@ When a file is opened, the right side switches to the reading or video playback 
 |---|---|
 | `→` / Space | Next page; advances one spread in double-page mode |
 | `←` | Previous page; goes back one spread in double-page mode |
+| `↑` / `↓` (continuous vertical scroll) | Previous page / next page |
 | `Shift + ←` / `Shift + →` | Move one page or one spread, depending on the current viewing mode |
 | `PageDown` / `PageUp` | Move forward / backward by 10 pages; stops at the first or last page |
 | `Home` / `End` | First page / last page |
-| Click the left / right mouse button | Previous page / next page by default. Swap under **View → Mouse page buttons**. |
+| Click the left / right mouse button (paged reading) | Previous page / next page by default. Swap under **View → Mouse page buttons**. |
+| Left-click an image (continuous vertical scroll) | Click within the upper half of the reading area for the previous page, or the lower half for the next page. Right-click has no page-turn action. |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
 | `Enter` (thumbnail browsing) | Open the selected file |
 | `Home` / `End` (thumbnail browsing) | Select the first / last item |
@@ -121,6 +124,17 @@ Video volume is retained when switching between videos and is remembered after r
 - Reading progress, the last browsed folder, double-page mode, cover display, spread order, mouse page buttons, zoom, and sorting preferences are saved.
 
 ## Continuous Reading
+
+### Continuous Vertical Scroll
+
+Open an image, comic archive, or PDF and choose **View → Reading Mode → Continuous Vertical Scroll**. Pages are stacked vertically and fit to the width of the reading area. Scroll with the mouse wheel or by dragging the image. Choose **Paged** to return to single-page or double-page viewing and use fixed zoom.
+
+- The **Pages** sidebar defaults to **Thumbnails** and can switch to **List**. Click an entry to jump to that page. If the sidebar is hidden, choose **View → Show Sidebar**.
+- When opening at a specific page or resuming a book, the sidebar highlights that page and brings it into view. The highlight follows as you scroll or turn pages. Resuming also restores the position within the page.
+- The midpoint of the visible reading area divides the left-click zones, even when partway down a tall image.
+- Press `↑` or `←` for the previous page, or `↓`, `→`, or Space for the next page. Use `PageUp` / `PageDown` to jump 10 pages and `Home` / `End` to go to the first or last page.
+
+### Switching Between Books
 
 - At the last page, pressing **Next Page** automatically opens the next archive / folder and starts from its first page.
 - At the first page, pressing **Previous Page** opens the previous archive / folder and starts from that source's first page.

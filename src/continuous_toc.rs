@@ -1,0 +1,361 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::{
+    collections::HashMap,
+    ops::Range,
+    path::Path,
+    sync::mpsc::{self, Receiver, Sender},
+};
+
+use super::{
+    decode_dynamic, display_name, egui, load_page_bytes, render_pdf_page, thumbnail_color, tr,
+    Book, Language, PageSource, THUMB_GEN_SIDE,
+};
+
+const THUMB_ROW_HEIGHT: f32 = 142.0;
+const THUMB_CACHE_MARGIN: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TocMode {
+    #[default]
+    Thumbnails,
+    List,
+}
+
+impl TocMode {
+    pub(crate) fn parse(text: &str) -> Self {
+        match text {
+            "list" => Self::List,
+            _ => Self::Thumbnails,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Thumbnails => "thumbnails",
+            Self::List => "list",
+        }
+    }
+}
+
+struct ThumbnailJob {
+    generation: u64,
+    page: usize,
+    source: PageSource,
+}
+
+struct ThumbnailResult {
+    generation: u64,
+    page: usize,
+    image: Option<egui::ColorImage>,
+}
+
+fn decode_thumbnail(source: PageSource) -> Option<egui::ColorImage> {
+    match source {
+        PageSource::PdfPage { pdf, index } => render_pdf_page(&pdf, index, THUMB_GEN_SIDE).ok(),
+        image_source => {
+            let (bytes, _) = load_page_bytes(image_source).ok()?;
+            decode_dynamic(&bytes)
+                .ok()
+                .map(|picture| thumbnail_color(picture.image))
+        }
+    }
+}
+
+struct VisibleRows {
+    mode: TocMode,
+    current: usize,
+    offset: f32,
+}
+
+pub(crate) struct ContinuousToc {
+    jobs: Sender<ThumbnailJob>,
+    results: Receiver<ThumbnailResult>,
+    generation: u64,
+    // Keep a single job in flight so jumping elsewhere never leaves a backlog for old rows.
+    awaiting_thumbnail: bool,
+    thumbnails: HashMap<usize, Option<egui::TextureHandle>>,
+    visible_rows: Option<VisibleRows>,
+}
+
+impl ContinuousToc {
+    pub(crate) fn new(ctx: egui::Context) -> Self {
+        let (jobs, job_rx) = mpsc::channel::<ThumbnailJob>();
+        let (result_tx, results) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_thumbnail(job.source)
+                }))
+                .unwrap_or(None);
+                let result = ThumbnailResult {
+                    generation: job.generation,
+                    page: job.page,
+                    image,
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Self {
+            jobs,
+            results,
+            generation: 0,
+            awaiting_thumbnail: false,
+            thumbnails: HashMap::new(),
+            visible_rows: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.thumbnails.clear();
+        self.visible_rows = None;
+    }
+
+    fn poll_thumbnail(&mut self, ctx: &egui::Context) {
+        if let Ok(result) = self.results.try_recv() {
+            self.awaiting_thumbnail = false;
+            if result.generation == self.generation {
+                let texture = result.image.map(|image| {
+                    ctx.load_texture(
+                        format!("toc-page-{}", result.page),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                self.thumbnails.insert(result.page, texture);
+            }
+        }
+    }
+
+    fn request_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        book: &Book,
+        book_path: Option<&Path>,
+        page: usize,
+    ) {
+        let job = book
+            .page_source(page, book_path)
+            .map(|source| ThumbnailJob {
+                generation: self.generation,
+                page,
+                source,
+            });
+        if let Ok(job) = job {
+            self.awaiting_thumbnail = self.jobs.send(job).is_ok();
+        }
+        if !self.awaiting_thumbnail {
+            self.thumbnails.insert(page, None);
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        book: &Book,
+        book_path: Option<&Path>,
+        current_page: usize,
+        mode: &mut TocMode,
+        lang: Language,
+    ) -> Option<usize> {
+        ui.heading(tr(lang, "頁面目錄"));
+        ui.horizontal(|ui| {
+            ui.selectable_value(mode, TocMode::Thumbnails, tr(lang, "縮圖"));
+            ui.selectable_value(mode, TocMode::List, tr(lang, "清單"));
+        });
+        ui.separator();
+
+        let mode = *mode;
+        let row_height = match mode {
+            TocMode::Thumbnails => THUMB_ROW_HEIGHT,
+            TocMode::List => ui.spacing().interact_size.y,
+        };
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("continuous-toc")
+            .auto_shrink([false, false]);
+        let previous = self.visible_rows.as_ref().filter(|rows| rows.mode == mode);
+        if previous.is_none_or(|rows| rows.current != current_page) {
+            let pitch = row_height + ui.spacing().item_spacing.y;
+            if let Some(offset) = follow_offset(
+                current_page,
+                pitch,
+                ui.available_height(),
+                previous.map(|rows| rows.offset),
+            ) {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+        }
+
+        self.poll_thumbnail(ui.ctx());
+        let output = scroll.show_rows(ui, row_height, book.len(), |ui, rows| {
+            if mode == TocMode::Thumbnails {
+                self.prepare_thumbnails(ui.ctx(), book, book_path, current_page, rows.clone());
+            } else {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            }
+            let mut target = None;
+            for page in rows {
+                let title = display_name(&book.name(page));
+                let selected = page == current_page;
+                let response = match mode {
+                    TocMode::Thumbnails => self.thumbnail_row(ui, page, selected, &title),
+                    TocMode::List => {
+                        let label = format!("{}  {title}", page + 1);
+                        ui.add_sized(
+                            [ui.available_width().max(0.0), row_height],
+                            egui::SelectableLabel::new(selected, label),
+                        )
+                    }
+                }
+                .on_hover_text(title);
+                if response.clicked() {
+                    target = Some(page);
+                }
+            }
+            target
+        });
+        self.visible_rows = Some(VisibleRows {
+            mode,
+            current: current_page,
+            offset: output.state.offset.y,
+        });
+        output.inner
+    }
+
+    fn prepare_thumbnails(
+        &mut self,
+        ctx: &egui::Context,
+        book: &Book,
+        book_path: Option<&Path>,
+        current_page: usize,
+        rows: Range<usize>,
+    ) {
+        let cached_rows =
+            rows.start.saturating_sub(THUMB_CACHE_MARGIN)..rows.end + THUMB_CACHE_MARGIN;
+        self.thumbnails.retain(|page, _| cached_rows.contains(page));
+        if self.awaiting_thumbnail {
+            return;
+        }
+        let focused = rows.contains(&current_page).then_some(current_page);
+        let missing = focused
+            .into_iter()
+            .chain(rows)
+            .find(|page| !self.thumbnails.contains_key(page));
+        if let Some(page) = missing {
+            self.request_thumbnail(ctx, book, book_path, page);
+        }
+    }
+
+    fn thumbnail_row(
+        &self,
+        ui: &mut egui::Ui,
+        page: usize,
+        selected: bool,
+        title: &str,
+    ) -> egui::Response {
+        let (row, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(0.0), THUMB_ROW_HEIGHT),
+            egui::Sense::click(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                selected,
+                format!("{}  {title}", page + 1),
+            )
+        });
+        let card = egui::Rect::from_center_size(
+            row.center(),
+            egui::vec2(row.width().min(124.0), row.height() - 2.0),
+        );
+        let painter = ui.painter();
+        let visuals = &ui.visuals().selection;
+        if selected {
+            painter.rect_filled(card, 4.0, visuals.bg_fill);
+            painter.rect_stroke(card, 4.0, visuals.stroke);
+        } else if response.hovered() || response.has_focus() {
+            painter.rect_filled(card, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let preview = egui::Rect::from_center_size(
+            egui::pos2(card.center().x, card.top() + 60.0),
+            egui::vec2((card.width() - 8.0).max(0.0), 112.0),
+        );
+        if let Some(Some(texture)) = self.thumbnails.get(&page) {
+            let size = texture.size_vec2();
+            let scale = (preview.width() / size.x).min(preview.height() / size.y);
+            painter.image(
+                texture.id(),
+                egui::Rect::from_center_size(preview.center(), size * scale),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(preview, 2.0, ui.visuals().faint_bg_color);
+        }
+        painter.text(
+            egui::pos2(card.center().x, card.bottom() - 10.0),
+            egui::Align2::CENTER_CENTER,
+            page + 1,
+            egui::FontId::proportional(13.0),
+            if selected {
+                visuals.stroke.color
+            } else {
+                ui.visuals().text_color()
+            },
+        );
+        response
+    }
+}
+
+fn follow_offset(
+    page: usize,
+    pitch: f32,
+    viewport_height: f32,
+    previous_offset: Option<f32>,
+) -> Option<f32> {
+    let top = page as f32 * pitch;
+    let bottom = top + pitch;
+    if let Some(offset) = previous_offset {
+        let end = offset + viewport_height;
+        if top >= offset && bottom <= end {
+            return None;
+        }
+        if viewport_height >= pitch && top <= end && bottom >= offset {
+            return Some(if top < offset {
+                top
+            } else {
+                bottom - viewport_height
+            });
+        }
+    }
+    Some((top + (pitch - viewport_height) * 0.5).max(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toc_reveals_a_page_on_open_or_jump_and_scrolls_only_when_needed() {
+        assert_eq!(follow_offset(56, 100.0, 500.0, None), Some(5400.0));
+        assert_eq!(follow_offset(56, 100.0, 500.0, Some(5400.0)), None);
+        assert_eq!(follow_offset(59, 100.0, 500.0, Some(5400.0)), Some(5500.0));
+        assert_eq!(follow_offset(10, 100.0, 500.0, Some(5500.0)), Some(800.0));
+        assert_eq!(follow_offset(0, 100.0, 500.0, None), Some(0.0));
+    }
+
+    #[test]
+    fn toc_uses_thumbnails_when_the_preference_is_missing_or_unrecognized() {
+        assert_eq!(TocMode::default(), TocMode::Thumbnails);
+        assert_eq!(TocMode::parse("unexpected"), TocMode::Thumbnails);
+        assert_eq!(TocMode::parse(TocMode::List.as_str()), TocMode::List);
+    }
+}
