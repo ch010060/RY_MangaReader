@@ -46,8 +46,11 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 
 ## User Interface
 
-<img width="2168" height="1433" alt="a" src="https://github.com/user-attachments/assets/da8970f8-e6a8-4fe3-9b06-08a0fc615195" />
-<img width="2119" height="1373" alt="b" src="https://github.com/user-attachments/assets/d0d7e45d-c577-40b8-a53b-978e07b0f9ed" />
+These macOS screenshots use the `HeadPatSanaEveryday` gallery from R-Yong's original README. [Original screenshots](https://github.com/ch010060/RY_MangaReader/blob/8a8e4d1320e16017c23d4ab2b14fe0bb144dd10c/README_EN.md#user-interface)
+
+![Thumbnail browser showing the HeadPatSanaEveryday gallery](assets/screenshots/thumbnail-browser.png)
+
+![Single-image reader with lastday.png selected in the sidebar](assets/screenshots/single-image-reader.png)
 
 ### Upper Left: Folder Tree
 
