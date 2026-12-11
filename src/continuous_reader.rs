@@ -5,9 +5,9 @@
 use super::continuous_layout::ContinuousLayout;
 use super::continuous_toc::ContinuousToc;
 use super::{
-    apply_page_scrollbar_style, display_name, localize_message, paint_pages, restore_ui_style, tr,
-    App, Nav, Overlay, PagePaintOptions, PaintPage, Playback, Rotation, Slot, MAX_CACHE_BYTES,
-    PAGE_DECODE_WORKERS,
+    apply_page_scrollbar_style, display_name, localize_message, paint_pages, restore_ui_style,
+    theme, tr, App, Nav, Overlay, PagePaintOptions, PaintPage, Playback, Rotation, Slot,
+    MAX_CACHE_BYTES, PAGE_DECODE_WORKERS,
 };
 use eframe::egui;
 use std::time::Duration;
@@ -346,8 +346,7 @@ impl App {
             );
             let Some((_, texture, original_size)) = frames.next_if(|(index, _, _)| *index == page)
             else {
-                ui.painter()
-                    .rect_filled(tile, 0.0, egui::Color32::from_gray(32));
+                ui.painter().rect_filled(tile, 0.0, theme::SURFACE_CARD);
                 let message = match self.cache.get(&page) {
                     Some(Slot::Failed(error)) => {
                         localize_message(lang, &format!("第 {} 頁讀取失敗：{}", page + 1, error))
@@ -359,7 +358,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     message,
                     egui::FontId::proportional(14.0),
-                    egui::Color32::LIGHT_GRAY,
+                    theme::TEXT_SECONDARY,
                 );
                 continue;
             };

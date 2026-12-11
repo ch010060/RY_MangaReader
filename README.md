@@ -48,8 +48,11 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 
 ## 畫面介紹
 
-<img width="2168" height="1433" alt="a" src="https://github.com/user-attachments/assets/da8970f8-e6a8-4fe3-9b06-08a0fc615195" />
-<img width="2119" height="1373" alt="b" src="https://github.com/user-attachments/assets/d0d7e45d-c577-40b8-a53b-978e07b0f9ed" />
+以下為 macOS 實機擷圖，沿用 R-Yong 原版 README 的 `HeadPatSanaEveryday` 示範圖集。[原版畫面](https://github.com/ch010060/RY_MangaReader/blob/8a8e4d1320e16017c23d4ab2b14fe0bb144dd10c/README.md#畫面介紹)
+
+![縮圖瀏覽介面，顯示 HeadPatSanaEveryday 圖集](assets/screenshots/thumbnail-browser.png)
+
+![單圖閱讀介面，左側清單選取 lastday.png](assets/screenshots/single-image-reader.png)
 
 ### 左上：樹狀資料夾
 

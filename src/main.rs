@@ -23,11 +23,13 @@ mod continuous_layout;
 mod continuous_reader;
 mod continuous_toc;
 mod file_info;
+mod icons;
 mod image_display;
 mod jpeg_xl;
 mod page_jump;
 mod quick_preview;
 mod reader_layout;
+mod theme;
 mod work_completion;
 
 use image_display::{AutoTone, Resampler, Resampling, Rotation};
@@ -820,16 +822,7 @@ fn format_video_time(milliseconds: i64) -> String {
 }
 
 fn apply_page_scrollbar_style(ui: &mut egui::Ui) -> Arc<egui::Style> {
-    let previous = ui.style().clone();
-    let style = ui.style_mut();
-    style.spacing.scroll.floating = false;
-    style.spacing.scroll.bar_width = 15.0;
-    style.spacing.scroll.foreground_color = false;
-    style.visuals.extreme_bg_color = egui::Color32::from_gray(70);
-    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_gray(125);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_gray(145);
-    style.visuals.widgets.active.bg_fill = egui::Color32::from_gray(160);
-    previous
+    theme::apply_page_scrollbar_style(ui)
 }
 
 fn restore_ui_style(ui: &mut egui::Ui, previous: Arc<egui::Style>) {
@@ -2808,13 +2801,28 @@ fn tree_ui(
                 let label_text = if is_cur {
                     egui::RichText::new(display_name)
                         .strong()
-                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .color(theme::ACCENT_TEXT)
                 } else {
                     egui::RichText::new(display_name)
                 };
+                let row_bg_idx = ui.painter().add(egui::Shape::Noop);
                 let label = ui
                     .add(egui::Label::new(label_text).sense(egui::Sense::click()))
-                    .on_hover_cursor(egui::CursorIcon::Default);
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if is_cur {
+                    let highlight = icon_response
+                        .rect
+                        .union(label.rect)
+                        .expand2(egui::vec2(4.0, 1.5));
+                    ui.painter().set(
+                        row_bg_idx,
+                        egui::Shape::rect_filled(
+                            highlight,
+                            theme::ROUNDING_CONTROL,
+                            theme::accent_soft(),
+                        ),
+                    );
+                }
                 if icon_response.clicked() || label.clicked() {
                     *clicked = Some(node.path.clone());
                 }
@@ -2858,56 +2866,18 @@ fn paint_tree_icon(ui: &mut egui::Ui, node: &TreeNode) -> egui::Response {
     let painter = ui.painter();
     let is_drive = node.name.starts_with("本機磁碟") || node.path.to_string_lossy().ends_with(':');
     if is_drive {
-        let body = egui::Rect::from_min_max(
-            rect.min + egui::vec2(1.0, 3.0),
-            rect.max - egui::vec2(1.0, 1.0),
-        );
-        painter.rect_filled(body, 2.0, egui::Color32::from_rgb(166, 177, 185));
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                body.min + egui::vec2(2.0, 2.0),
-                egui::pos2(body.right() - 2.0, body.center().y),
-            ),
-            1.0,
-            egui::Color32::from_rgb(224, 231, 235),
-        );
-        painter.circle_filled(
-            egui::pos2(body.right() - 3.0, body.bottom() - 2.0),
-            1.0,
-            egui::Color32::from_rgb(70, 145, 210),
-        );
+        icons::paint_tree_drive_icon(painter, rect);
     } else {
-        let back = egui::Rect::from_min_max(
-            rect.min + egui::vec2(1.0, 3.0),
-            rect.max - egui::vec2(1.0, 1.0),
-        );
-        let tab = egui::Rect::from_min_max(
-            rect.min + egui::vec2(2.0, 1.0),
-            rect.min + egui::vec2(9.0, 6.0),
-        );
         let color = match node.name.as_str() {
-            "桌面" => egui::Color32::from_rgb(91, 173, 226),
-            "下載" => egui::Color32::from_rgb(86, 183, 133),
-            "文件" => egui::Color32::from_rgb(157, 174, 192),
-            "圖片" => egui::Color32::from_rgb(83, 166, 213),
-            "影片" => egui::Color32::from_rgb(156, 125, 207),
-            "音樂" => egui::Color32::from_rgb(220, 133, 145),
-            _ => egui::Color32::from_rgb(237, 190, 83),
+            "桌面" => egui::Color32::from_rgb(96, 165, 250),
+            "下載" => egui::Color32::from_rgb(74, 222, 128),
+            "文件" => theme::TEXT_SECONDARY,
+            "圖片" => egui::Color32::from_rgb(56, 189, 248),
+            "影片" => theme::BADGE_VIDEO,
+            "音樂" => egui::Color32::from_rgb(244, 114, 182),
+            _ => theme::FOLDER_ACCENT,
         };
-        painter.rect_filled(back, 2.0, color.gamma_multiply(0.88));
-        painter.rect_filled(tab, 1.5, color);
-        let front = egui::Rect::from_min_max(
-            rect.min + egui::vec2(1.0, 6.0),
-            rect.max - egui::vec2(1.0, 1.0),
-        );
-        painter.rect_filled(front, 2.0, color);
-        painter.line_segment(
-            [
-                front.left_bottom() + egui::vec2(1.0, -1.0),
-                front.right_bottom() + egui::vec2(-1.0, -1.0),
-            ],
-            egui::Stroke::new(1.0_f32, color.gamma_multiply(0.75)),
-        );
+        icons::paint_tree_folder_icon(painter, rect, color);
     }
     response
 }
@@ -3603,6 +3573,72 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "無法開啟影片") => "无法打开视频",
         (Language::English, "無法開啟影片") => "Could not open video",
         (Language::Japanese, "無法開啟影片") => "動画を開けませんでした",
+        (Language::SimplifiedChinese, "上一頁") => "上一页",
+        (Language::English, "上一頁") => "Previous page",
+        (Language::Japanese, "上一頁") => "前のページ",
+        (Language::SimplifiedChinese, "下一頁") => "下一页",
+        (Language::English, "下一頁") => "Next page",
+        (Language::Japanese, "下一頁") => "次のページ",
+        (Language::SimplifiedChinese, "單頁") => "单页",
+        (Language::English, "單頁") => "Single",
+        (Language::Japanese, "單頁") => "単頁",
+        (Language::SimplifiedChinese, "雙頁") => "双页",
+        (Language::English, "雙頁") => "Spread",
+        (Language::Japanese, "雙頁") => "見開き",
+        (Language::SimplifiedChinese, "右翻") => "右翻",
+        (Language::English, "右翻") => "RTL",
+        (Language::Japanese, "右翻") => "右綴じ",
+        (Language::SimplifiedChinese, "左翻") => "左翻",
+        (Language::English, "左翻") => "LTR",
+        (Language::Japanese, "左翻") => "左綴じ",
+        (Language::SimplifiedChinese, "視窗") => "窗口",
+        (Language::English, "視窗") => "Fit",
+        (Language::Japanese, "視窗") => "全体",
+        (Language::SimplifiedChinese, "寬度") => "宽度",
+        (Language::English, "寬度") => "Width",
+        (Language::Japanese, "寬度") => "幅",
+        (Language::SimplifiedChinese, "原寸") => "原寸",
+        (Language::English, "原寸") => "1:1",
+        (Language::Japanese, "原寸") => "原寸",
+        (Language::SimplifiedChinese, "連續") => "连续",
+        (Language::English, "連續") => "Scroll",
+        (Language::Japanese, "連續") => "縦連",
+        (Language::SimplifiedChinese, "側邊欄") => "侧边栏",
+        (Language::English, "側邊欄") => "Sidebar",
+        (Language::Japanese, "側邊欄") => "サイドバー",
+        (Language::SimplifiedChinese, "緊密") => "紧凑",
+        (Language::English, "緊密") => "Compact",
+        (Language::Japanese, "緊密") => "密",
+        (Language::SimplifiedChinese, "一般") => "普通",
+        (Language::English, "一般") => "Standard",
+        (Language::Japanese, "一般") => "標準",
+        (Language::SimplifiedChinese, "點擊切換單頁 / 雙頁") => "点击切换单页 / 双页",
+        (Language::English, "點擊切換單頁 / 雙頁") => "Toggle single / two-page spread (S)",
+        (Language::Japanese, "點擊切換單頁 / 雙頁") => "単頁 / 見開きを切替 (S)",
+        (Language::SimplifiedChinese, "點擊切換雙頁方向") => "点击切换双页排列方向",
+        (Language::English, "點擊切換雙頁方向") => "Toggle spread direction (R)",
+        (Language::Japanese, "點擊切換雙頁方向") => "見開き方向を切替 (R)",
+        (Language::SimplifiedChinese, "點擊切換縮放模式") => "点击切换缩放模式",
+        (Language::English, "點擊切換縮放模式") => "Cycle fit mode (1 / 2 / 3)",
+        (Language::Japanese, "點擊切換縮放模式") => "表示倍率を切替 (1 / 2 / 3)",
+        (Language::SimplifiedChinese, "點擊切換逐頁 / 連續捲動") => {
+            "点击切换逐页 / 连续滚动"
+        }
+        (Language::English, "點擊切換逐頁 / 連續捲動") => {
+            "Toggle paged / continuous scroll"
+        }
+        (Language::Japanese, "點擊切換逐頁 / 連續捲動") => {
+            "ページ送り / 縦スクロールを切替"
+        }
+        (Language::SimplifiedChinese, "點擊切換縮圖模式") => "点击切换缩略图模式",
+        (Language::English, "點擊切換縮圖模式") => "Toggle standard / compact thumbnails",
+        (Language::Japanese, "點擊切換縮圖模式") => "サムネイル表示密度を切替",
+        (Language::SimplifiedChinese, "點擊顯示 / 隱藏側邊欄") => "点击显示 / 隐藏侧边栏",
+        (Language::English, "點擊顯示 / 隱藏側邊欄") => "Show / hide sidebar",
+        (Language::Japanese, "點擊顯示 / 隱藏側邊欄") => "サイドバーの表示を切替",
+        (Language::SimplifiedChinese, "關閉") => "关闭",
+        (Language::English, "關閉") => "Close",
+        (Language::Japanese, "關閉") => "閉じる",
         (Language::SimplifiedChinese, "影片已開啟，但音訊裝置初始化失敗") => {
             "视频已打开，但音频设备初始化失败"
         }
@@ -4521,6 +4557,24 @@ struct App {
 }
 
 impl App {
+    fn set_continuous_reading(&mut self, continuous: bool, ctx: &egui::Context) {
+        if self.state.continuous_reading == continuous {
+            return;
+        }
+        self.state.continuous_reading = continuous;
+        self.last_view.clear();
+        if continuous {
+            self.continuous.seek_to(self.page);
+        } else {
+            *self.continuous_work.lock().unwrap() = None;
+            self.reset_pages();
+            self.paged_scroll_position = None;
+        }
+        self.saved_page = usize::MAX;
+        self.save_due = Some(Instant::now() + Duration::from_secs(1));
+        ctx.request_repaint();
+    }
+
     fn open_page_jump(&mut self) {
         self.page_jump = Some(page_jump::PageJump::new(self.page));
         self.playback_due = None;
@@ -6121,25 +6175,153 @@ impl App {
         }
     }
 
+    fn thumbnail_breadcrumbs(
+        ui: &mut egui::Ui,
+        crumbs: &[(String, PathBuf)],
+        full_path: &str,
+        actions: &mut Vec<UiAction>,
+    ) {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let width = ui.available_width();
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let separator =
+            ui.painter()
+                .layout_no_wrap("›".to_owned(), font.clone(), theme::TEXT_MUTED);
+        let ellipsis = ui
+            .painter()
+            .layout_no_wrap("…".to_owned(), font, theme::TEXT_MUTED);
+        let separator_width = separator.size().x.ceil() + 2.0 * ui.spacing().item_spacing.x;
+        let ellipsis_width = ellipsis.size().x.ceil();
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let count = crumbs.len();
+        let max_visible = if width < 260.0 { 2 } else { 4 };
+        let collapsed = count > max_visible;
+        let mut indices: Vec<Option<usize>> = if collapsed {
+            let tail_start = count + 1 - max_visible;
+            [Some(0), None]
+                .into_iter()
+                .chain((tail_start..count).map(Some))
+                .collect()
+        } else {
+            (0..count).map(Some).collect()
+        };
+        let mut buttons_left = count.min(max_visible);
+        let mut button_budget = width - separator_width * (indices.len() - 1) as f32;
+        if collapsed {
+            button_budget -= ellipsis_width;
+        }
+        if button_budget < (padding + ellipsis_width) * buttons_left as f32 {
+            indices = vec![Some(count - 1)];
+            buttons_left = 1;
+            button_budget = width;
+        }
+
+        for (position, index) in indices.into_iter().enumerate() {
+            if position > 0 {
+                ui.label(separator.clone());
+            }
+            let Some(index) = index else {
+                ui.label(ellipsis.clone()).on_hover_text(full_path);
+                continue;
+            };
+            let (label, target) = &crumbs[index];
+            let is_current = index == count - 1;
+            let button =
+                egui::Button::new(egui::RichText::new(label).size(12.5).color(if is_current {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_SECONDARY
+                }))
+                .truncate()
+                .fill(if is_current {
+                    theme::SURFACE_CONTROL
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::NONE)
+                .rounding(egui::Rounding::same(4.0));
+            let max_width = (button_budget / buttons_left as f32).floor();
+            let response = ui
+                .allocate_ui_with_layout(egui::vec2(max_width, 22.0), *ui.layout(), |ui| {
+                    ui.add(button)
+                })
+                .inner
+                .on_hover_text(full_path);
+            button_budget -= response.rect.width();
+            buttons_left -= 1;
+            if !is_current && response.clicked() {
+                actions.push(UiAction::Browse(target.clone()));
+            }
+        }
+    }
+
     fn thumbs_ui(
         &mut self,
         ui: &mut egui::Ui,
         actions: &mut Vec<UiAction>,
         restoring_preview: bool,
     ) {
-        let dir_text = self
+        let crumbs = self
+            .browse_dir
+            .as_deref()
+            .map(theme::path_breadcrumbs)
+            .unwrap_or_default();
+        let full_dir_text = self
             .browse_dir
             .as_ref()
             .map(|d| d.display().to_string())
             .unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(dir_text).color(egui::Color32::LIGHT_GRAY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::Slider::new(&mut self.thumb_size, 100.0..=240.0).show_value(false));
-                ui.label(tr(self.state.language, "縮圖大小"));
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 4))
+            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    let spacing = ui.spacing().item_spacing.x;
+                    let slider_width = (width * 0.5).clamp(40.0, 96.0).min(width);
+                    let slider_label_text = tr(self.state.language, "縮圖大小");
+                    let slider_label = ui.painter().layout_no_wrap(
+                        slider_label_text.to_owned(),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        theme::TEXT_SECONDARY,
+                    );
+                    let label_width = slider_label.size().x.ceil() + spacing;
+                    let mut crumb_budget = (width - slider_width - spacing).max(0.0);
+                    let show_label = crumb_budget - label_width >= 90.0;
+                    if show_label {
+                        crumb_budget -= label_width;
+                    }
+                    if !crumbs.is_empty() && crumb_budget >= 32.0 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(crumb_budget, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(crumb_budget);
+                                Self::thumbnail_breadcrumbs(ui, &crumbs, &full_dir_text, actions);
+                            },
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().slider_width = slider_width;
+                        ui.add(
+                            egui::Slider::new(&mut self.thumb_size, 100.0..=240.0)
+                                .show_value(false),
+                        )
+                        .on_hover_text(slider_label_text);
+                        if show_label {
+                            ui.label(slider_label);
+                        }
+                    });
+                });
             });
-        });
-        ui.separator();
+        ui.painter().line_segment(
+            [
+                egui::pos2(ui.min_rect().left(), ui.cursor().top()),
+                egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+            ],
+            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
+        ui.add_space(2.0);
 
         if self.entries.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -6271,18 +6453,44 @@ impl App {
                         let resp =
                             ui.interact(cell, ui.id().with(("thumb", idx)), egui::Sense::click());
                         let selected = self.selected_thumb == Some(idx);
-                        if selected && !compact {
-                            painter.rect_filled(
-                                cell.shrink(2.0),
-                                4.0,
-                                egui::Color32::from_rgb(80, 80, 220),
-                            );
+                        if !compact {
+                            let card = cell.shrink(3.0);
+                            if selected {
+                                painter.rect_filled(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    theme::accent_soft(),
+                                );
+                                painter.rect_stroke(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    egui::Stroke::new(1.5_f32, theme::ACCENT),
+                                );
+                            } else if resp.hovered() {
+                                painter.rect_filled(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    theme::SURFACE_HOVER,
+                                );
+                                painter.rect_stroke(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                                );
+                            } else {
+                                painter.rect_filled(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    theme::SURFACE_CARD,
+                                );
+                                painter.rect_stroke(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                );
+                            }
                         } else if resp.hovered() {
-                            painter.rect_filled(
-                                cell.shrink(2.0),
-                                4.0,
-                                egui::Color32::from_gray(40),
-                            );
+                            painter.rect_filled(cell.shrink(1.0), 4.0, theme::SURFACE_HOVER);
                         }
 
                         let area = egui::Rect::from_min_size(
@@ -6291,20 +6499,26 @@ impl App {
                         );
                         let is_folder = self.entries[idx].kind == EntryKind::Folder;
                         let img_area = if is_folder {
-                            // 資料夾：畫一個資料夾外框，裡面放第一張圖的縮圖
+                            // 資料夾：低飽和暗金耳框，不搶過內部封面縮圖
                             let body = egui::Rect::from_min_max(
-                                area.min + egui::vec2(0.0, 14.0),
+                                area.min + egui::vec2(0.0, 10.0),
                                 area.max,
                             );
                             let tab = egui::Rect::from_min_size(
                                 area.min,
-                                egui::vec2(area.width() * 0.4, 20.0),
+                                egui::vec2(area.width() * 0.38, 14.0),
                             );
-                            painter.rect_filled(tab, 4.0, egui::Color32::from_rgb(190, 150, 60));
-                            painter.rect_filled(body, 6.0, egui::Color32::from_rgb(220, 175, 70));
-                            body.shrink(8.0)
+                            let border = egui::Stroke::new(1.0_f32, theme::folder_border());
+                            painter.rect_filled(tab, 4.0, theme::FOLDER_TAB);
+                            painter.rect_stroke(tab, 4.0, border);
+                            painter.rect_filled(body, 6.0, theme::FOLDER_BG);
+                            painter.rect_stroke(body, 6.0, border);
+                            body.shrink(6.0)
                         } else {
-                            area
+                            if !compact {
+                                painter.rect_filled(area, 5.0, theme::CANVAS_READ);
+                            }
+                            area.shrink(if compact { 0.0 } else { 3.0 })
                         };
                         match self.thumbs.get(&path) {
                             Some(Thumb::Ready(tex)) => {
@@ -6317,8 +6531,8 @@ impl App {
                                 if !is_folder {
                                     painter.rect_filled(
                                         area.shrink(4.0),
-                                        4.0,
-                                        egui::Color32::from_gray(32),
+                                        theme::ROUNDING_CONTROL,
+                                        theme::SURFACE_CARD,
                                     );
                                     let label = match other {
                                         Some(Thumb::Pending) => "…".to_string(),
@@ -6328,10 +6542,50 @@ impl App {
                                         area.center(),
                                         egui::Align2::CENTER_CENTER,
                                         label,
-                                        egui::FontId::proportional(18.0),
-                                        egui::Color32::GRAY,
+                                        egui::FontId::proportional(16.0),
+                                        theme::TEXT_MUTED,
                                     );
                                 }
+                            }
+                        }
+                        if !compact {
+                            let badge = if is_folder {
+                                Some((
+                                    tr(self.state.language, "資料夾").to_owned(),
+                                    theme::FOLDER_ACCENT,
+                                ))
+                            } else {
+                                match self.entries[idx].kind {
+                                    EntryKind::Archive => Some((
+                                        self.entries[idx].ext.to_uppercase(),
+                                        theme::BADGE_ARCHIVE,
+                                    )),
+                                    EntryKind::Pdf => Some(("PDF".to_owned(), theme::BADGE_PDF)),
+                                    EntryKind::Video => Some((
+                                        self.entries[idx].ext.to_uppercase(),
+                                        theme::BADGE_VIDEO,
+                                    )),
+                                    EntryKind::Image | EntryKind::Folder => None,
+                                }
+                            };
+                            if let Some((text, fg)) = badge.filter(|(t, _)| !t.is_empty()) {
+                                let pad = egui::vec2(5.0, 2.0);
+                                let galley = painter.layout_no_wrap(
+                                    text,
+                                    egui::FontId::proportional(10.5),
+                                    fg,
+                                );
+                                let bsize = galley.size() + pad * 2.0;
+                                let corner =
+                                    egui::pos2(area.left() + 5.0, area.bottom() - bsize.y - 5.0);
+                                let brect = egui::Rect::from_min_size(corner, bsize);
+                                painter.rect_filled(brect, 4.0, theme::badge_bg());
+                                painter.rect_stroke(
+                                    brect,
+                                    4.0,
+                                    egui::Stroke::new(1.0_f32, theme::badge_border()),
+                                );
+                                painter.galley(corner + pad, galley, fg);
                             }
                         }
                         if !self.validated_read.is_empty() {
@@ -6339,20 +6593,22 @@ impl App {
                                 work_key(&path).filter(|key| self.validated_read.contains(key))
                             {
                                 let lang = self.state.language;
-                                let padding = egui::vec2(6.0, 3.0);
+                                let padding = egui::vec2(6.0, 2.5);
                                 let galley = painter.layout_no_wrap(
                                     tr(lang, "已讀").to_owned(),
-                                    egui::FontId::proportional(12.0),
-                                    egui::Color32::WHITE,
+                                    egui::FontId::proportional(11.0),
+                                    theme::READ_BADGE_TEXT,
                                 );
                                 let size = galley.size() + padding * 2.0;
-                                let corner = area.right_top() + egui::vec2(-size.x - 4.0, 4.0);
-                                painter.rect_filled(
-                                    egui::Rect::from_min_size(corner, size),
+                                let corner = area.right_top() + egui::vec2(-size.x - 5.0, 5.0);
+                                let badge_rect = egui::Rect::from_min_size(corner, size);
+                                painter.rect_filled(badge_rect, 4.0, theme::read_badge_bg());
+                                painter.rect_stroke(
+                                    badge_rect,
                                     4.0,
-                                    egui::Color32::from_rgb(34, 93, 66),
+                                    egui::Stroke::new(1.0_f32, theme::read_badge_border()),
                                 );
-                                painter.galley(corner + padding, galley, egui::Color32::WHITE);
+                                painter.galley(corner + padding, galley, theme::READ_BADGE_TEXT);
                                 resp.context_menu(|ui| {
                                     if ui.button(tr(lang, "取消已讀")).clicked() {
                                         self.validated_read.remove(&key);
@@ -6366,13 +6622,13 @@ impl App {
                         if compact && selected {
                             painter.rect_stroke(
                                 area.expand(1.0),
-                                2.0,
-                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(98, 137, 255)),
+                                4.0,
+                                egui::Stroke::new(1.5_f32, theme::ACCENT),
                             );
                         }
                         let label_rect = egui::Rect::from_min_max(
-                            egui::pos2(cell.left() + 5.0, area.bottom() + label_gap),
-                            egui::pos2(cell.right() - 5.0, cell.bottom() - 3.0),
+                            egui::pos2(cell.left() + 7.0, area.bottom() + label_gap),
+                            egui::pos2(cell.right() - 7.0, cell.bottom() - 4.0),
                         );
                         let max_rows = if compact { 1 } else { 3 };
                         let entry = &self.entries[idx];
@@ -6380,7 +6636,7 @@ impl App {
                             &painter.with_clip_rect(cell),
                             label_rect,
                             &display_name(&entry.name),
-                            entry.kind,
+                            selected,
                             max_rows,
                         );
 
@@ -6412,45 +6668,28 @@ impl App {
         painter: &egui::Painter,
         rect: egui::Rect,
         name: &str,
-        kind: EntryKind,
+        selected: bool,
         max_rows: usize,
     ) {
         if !rect.is_positive() {
             return;
         }
-        let icon_w = 20.0;
-        let gap = 3.0;
-        let show_icon = rect.width() >= icon_w + gap * 2.0 + 20.0;
-        let icon_space = if show_icon { icon_w + gap * 2.0 } else { 0.0 };
-        let font_id = egui::FontId::proportional(13.0);
+        let color = if selected {
+            egui::Color32::WHITE
+        } else {
+            theme::TEXT_PRIMARY
+        };
+        let font_id = egui::FontId::proportional(12.5);
         let mut job = egui::text::LayoutJob::default();
-        job.append(
-            name,
-            0.0,
-            egui::TextFormat::simple(font_id, egui::Color32::WHITE),
-        );
+        job.append(name, 0.0, egui::TextFormat::simple(font_id, color));
         job.halign = egui::Align::Center;
-        // 固定文字區寬度，避免長檔名或圖示伸出卡片。文字從標題框頂端開始。
-        job.wrap.max_width = rect.width() - icon_space;
+        job.wrap.max_width = rect.width().max(12.0);
         job.wrap.max_rows = max_rows;
         job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         let galley = painter.layout_job(job);
-        // Galley 以中心 X 對齊卡片，並向右移半個圖示寬度；這樣圖示可放在
-        // 第一行文字之前，同時整個「圖示 + 首行」仍留在卡片內。
-        let mut text_origin = egui::pos2(rect.center().x, rect.top());
-        if let Some(first_row) = galley.rows.first().filter(|_| show_icon) {
-            text_origin.x += (icon_w + gap) * 0.5;
-            let icon_rect = egui::Rect::from_min_size(
-                egui::pos2(
-                    text_origin.x + first_row.rect.left() - gap - icon_w,
-                    rect.top() + first_row.rect.center().y - 9.0,
-                ),
-                egui::vec2(icon_w, 18.0),
-            );
-            Self::paint_file_type_icon(painter, icon_rect, kind);
-        }
-        painter.galley(text_origin, galley, egui::Color32::WHITE);
+        let text_origin = egui::pos2(rect.center().x, rect.top());
+        painter.galley(text_origin, galley, color);
     }
 
     fn file_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
@@ -6479,7 +6718,7 @@ impl App {
         if in_archive {
             ui.label(
                 egui::RichText::new(tr(self.state.language, "壓縮檔內容（點選跳到該頁）"))
-                    .color(egui::Color32::LIGHT_GRAY),
+                    .color(theme::TEXT_SECONDARY),
             );
             self.archive_list_ui(ui, actions);
         } else {
@@ -6487,143 +6726,54 @@ impl App {
         }
     }
 
-    /// 以 Windows 檔案總管風格圖示呈現項目類型。
-    fn file_type_icon(ui: &mut egui::Ui, kind: EntryKind) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::hover());
-        let p = ui.painter();
-        Self::paint_file_type_icon(p, rect, kind);
-    }
-
-    fn paint_file_type_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryKind) {
-        let x = rect.left() + 1.0;
-        let y = rect.top() + 1.0;
-        let stroke = egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(105, 112, 122));
-
-        if kind == EntryKind::Folder {
-            let gold = egui::Color32::from_rgb(255, 197, 55);
-            p.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x + 1.0, y + 5.0),
-                    egui::pos2(x + 17.0, y + 15.0),
-                ),
-                1.5,
-                gold,
+    fn sidebar_list_row(
+        ui: &mut egui::Ui,
+        row_h: f32,
+        kind: EntryKind,
+        label: &str,
+        selected: bool,
+        muted: bool,
+    ) -> egui::Response {
+        let width = ui.available_width().max(24.0);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            if selected {
+                painter.rect_filled(rect, theme::ROUNDING_CONTROL, theme::accent_soft());
+                painter.rect_stroke(
+                    rect,
+                    theme::ROUNDING_CONTROL,
+                    egui::Stroke::new(1.0, theme::accent_border()),
+                );
+            } else if response.hovered() {
+                painter.rect_filled(rect, theme::ROUNDING_CONTROL, theme::SURFACE_HOVER);
+            }
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 14.0, rect.center().y),
+                egui::vec2(16.0, 16.0),
             );
-            p.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x + 2.0, y + 3.0),
-                    egui::pos2(x + 9.0, y + 7.0),
-                ),
-                1.0,
-                egui::Color32::from_rgb(255, 215, 94),
-            );
-            p.line_segment(
-                [egui::pos2(x + 1.0, y + 5.0), egui::pos2(x + 17.0, y + 5.0)],
-                stroke,
-            );
-            p.line_segment(
-                [egui::pos2(x + 1.0, y + 5.0), egui::pos2(x + 1.0, y + 15.0)],
-                stroke,
-            );
-            p.line_segment(
-                [
-                    egui::pos2(x + 1.0, y + 15.0),
-                    egui::pos2(x + 17.0, y + 15.0),
-                ],
-                stroke,
-            );
-            p.line_segment(
-                [
-                    egui::pos2(x + 17.0, y + 5.0),
-                    egui::pos2(x + 17.0, y + 15.0),
-                ],
-                stroke,
-            );
-            return;
+            icons::paint_entry_icon(painter, icon_rect, kind);
+            let text_left = rect.left() + 26.0;
+            let max_text_w = (rect.right() - text_left - 6.0).max(12.0);
+            let color = if selected {
+                egui::Color32::WHITE
+            } else if muted {
+                theme::TEXT_SECONDARY
+            } else {
+                theme::TEXT_PRIMARY
+            };
+            let font_id = egui::TextStyle::Body.resolve(ui.style());
+            let mut job =
+                egui::text::LayoutJob::simple(label.to_owned(), font_id, color, max_text_w);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let galley = painter.layout_job(job);
+            let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y * 0.5);
+            painter.with_clip_rect(rect).galley(text_pos, galley, color);
         }
-
-        let paper =
-            egui::Rect::from_min_max(egui::pos2(x + 3.0, y), egui::pos2(x + 15.0, y + 16.0));
-        p.rect_filled(paper, 1.0, egui::Color32::from_rgb(250, 251, 253));
-        p.rect_stroke(paper, 1.0, stroke);
-        p.line_segment(
-            [egui::pos2(x + 11.0, y), egui::pos2(x + 11.0, y + 4.0)],
-            stroke,
-        );
-        p.line_segment(
-            [egui::pos2(x + 11.0, y + 4.0), egui::pos2(x + 15.0, y + 4.0)],
-            stroke,
-        );
-
-        match kind {
-            EntryKind::Image => {
-                p.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x + 5.0, y + 7.0),
-                        egui::pos2(x + 13.0, y + 13.0),
-                    ),
-                    0.5,
-                    egui::Color32::from_rgb(205, 233, 247),
-                );
-                p.circle_filled(
-                    egui::pos2(x + 11.0, y + 8.5),
-                    1.0,
-                    egui::Color32::from_rgb(250, 190, 63),
-                );
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(x + 5.5, y + 12.5),
-                        egui::pos2(x + 8.5, y + 9.5),
-                        egui::pos2(x + 11.0, y + 12.5),
-                    ],
-                    egui::Color32::from_rgb(80, 166, 98),
-                    egui::Stroke::NONE,
-                ));
-            }
-            EntryKind::Archive => {
-                p.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x + 8.0, y + 5.0),
-                        egui::pos2(x + 10.0, y + 15.0),
-                    ),
-                    0.0,
-                    egui::Color32::from_rgb(40, 115, 190),
-                );
-                for zy in [6.0, 9.0, 12.0] {
-                    p.line_segment(
-                        [egui::pos2(x + 8.0, y + zy), egui::pos2(x + 10.0, y + zy)],
-                        egui::Stroke::new(0.6_f32, egui::Color32::WHITE),
-                    );
-                }
-            }
-            EntryKind::Pdf => {
-                p.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x + 4.0, y + 9.0),
-                        egui::pos2(x + 14.0, y + 14.0),
-                    ),
-                    0.5,
-                    egui::Color32::from_rgb(190, 48, 45),
-                );
-                p.text(
-                    egui::pos2(x + 9.0, y + 11.5),
-                    egui::Align2::CENTER_CENTER,
-                    "PDF",
-                    egui::FontId::proportional(4.5),
-                    egui::Color32::WHITE,
-                );
-            }
-            EntryKind::Video => {
-                p.text(
-                    egui::pos2(x + 9.0, y + 10.0),
-                    egui::Align2::CENTER_CENTER,
-                    "▶",
-                    egui::FontId::proportional(8.0),
-                    egui::Color32::from_rgb(46, 118, 196),
-                );
-            }
-            EntryKind::Folder => unreachable!(),
-        }
+        response
     }
 
     /// 目前資料夾裡的圖片 / 壓縮檔 / 子資料夾
@@ -6644,7 +6794,7 @@ impl App {
             })
             .collect();
         let total = filtered.len() + offset;
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(24.0);
         let current_file: Option<PathBuf> = match (&self.book, &self.book_path) {
             (Some(Book::Folder { files }), _) => files.get(self.page).cloned(),
             (Some(_), Some(p)) | (None, Some(p))
@@ -6660,64 +6810,74 @@ impl App {
             .as_ref()
             .and_then(|c| self.entries.iter().position(|e| &e.path == c))
             .map(|i| i + offset);
-        let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
-        if let Some(r) = cur_row {
-            if self.list_seen != r {
-                area = area.vertical_scroll_offset(
-                    (r as f32 * row_h - ui.available_height() / 2.0).max(0.0),
-                );
-                self.list_seen = r;
+        let row_spacing = 2.0;
+        let row_pitch = row_h + row_spacing;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = row_spacing;
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some(r) = cur_row {
+                if self.list_seen != r {
+                    area = area.vertical_scroll_offset(
+                        (r as f32 * row_pitch - ui.available_height() / 2.0).max(0.0),
+                    );
+                    self.list_seen = r;
+                }
             }
-        }
 
-        area.show_rows(ui, row_h, total, |ui, range| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            for row in range {
-                if has_parent && row == 0 {
-                    let mut clicked = false;
-                    ui.horizontal(|ui| {
-                        Self::file_type_icon(ui, EntryKind::Folder);
-                        clicked = ui.selectable_label(false, "..").clicked();
+            area.show_rows(ui, row_h, total, |ui, range| {
+                for row in range {
+                    if has_parent && row == 0 {
+                        let resp =
+                            Self::sidebar_list_row(ui, row_h, EntryKind::Folder, "..", false, true);
+                        if resp.clicked() {
+                            if let Some(p) = &parent {
+                                actions.push(UiAction::Browse(p.clone()));
+                            }
+                        }
+                        continue;
+                    }
+                    let entry_index = filtered[row - offset];
+                    let e = &self.entries[entry_index];
+                    let selected = current_file.as_ref() == Some(&e.path)
+                        || (self.book.is_none()
+                            && self.video_player.is_none()
+                            && self.loading.is_none()
+                            && self.selected_thumb == Some(entry_index));
+                    let resp = Self::sidebar_list_row(
+                        ui,
+                        row_h,
+                        e.kind,
+                        &display_name(&e.name),
+                        selected,
+                        false,
+                    );
+                    let clicked = resp.clicked();
+                    let double_clicked = resp.double_clicked();
+                    let _ = resp.on_hover_ui(|ui| {
+                        ui.label(display_name(&e.name));
+                        ui.label(
+                            egui::RichText::new(format_entry_info(e))
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
                     });
                     if clicked {
-                        if let Some(p) = &parent {
-                            actions.push(UiAction::Browse(p.clone()));
-                        }
-                    }
-                    continue;
-                }
-                let entry_index = filtered[row - offset];
-                let e = &self.entries[entry_index];
-                let selected = current_file.as_ref() == Some(&e.path)
-                    || (self.book.is_none()
-                        && self.video_player.is_none()
-                        && self.loading.is_none()
-                        && self.selected_thumb == Some(entry_index));
-                let mut clicked = false;
-                let mut double_clicked = false;
-                ui.horizontal(|ui| {
-                    Self::file_type_icon(ui, e.kind);
-                    let resp = ui.selectable_label(selected, display_name(&e.name));
-                    clicked = resp.clicked();
-                    double_clicked = resp.double_clicked();
-                    let _ = resp.on_hover_ui(|ui| {
-                        ui.label(format_entry_info(e));
-                    });
-                });
-                if clicked {
-                    self.list_seen = row;
-                    if self.book.is_none() && self.video_player.is_none() && self.loading.is_none()
-                    {
-                        self.selected_thumb = Some(entry_index);
-                        self.scroll_to_selected = true;
-                        if double_clicked {
+                        self.list_seen = row;
+                        if self.book.is_none()
+                            && self.video_player.is_none()
+                            && self.loading.is_none()
+                        {
+                            self.selected_thumb = Some(entry_index);
+                            self.scroll_to_selected = true;
+                            if double_clicked {
+                                actions.push(UiAction::Open(e.path.clone()));
+                            }
+                        } else {
                             actions.push(UiAction::Open(e.path.clone()));
                         }
-                    } else {
-                        actions.push(UiAction::Open(e.path.clone()));
                     }
                 }
-            }
+            });
         });
     }
 
@@ -6749,50 +6909,50 @@ impl App {
             }
         };
         let total = filtered.len() + 1; // 第 0 列是「..」
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(24.0);
         let visible_page_row = filtered.iter().position(|&i| i == self.page).map(|i| i + 1);
-        let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
-        if let Some(page_row) = visible_page_row.filter(|r| self.list_seen != *r) {
-            area = area.vertical_scroll_offset(
-                (page_row as f32 * row_h - ui.available_height() / 2.0).max(0.0),
-            );
-            self.list_seen = page_row;
-        }
-
-        area.show_rows(ui, row_h, total, |ui, range| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            for row in range {
-                if row == 0 {
-                    let mut clicked = false;
-                    ui.horizontal(|ui| {
-                        Self::file_type_icon(ui, EntryKind::Folder);
-                        clicked = ui
-                            .selectable_label(
-                                false,
-                                format!(".. ({})", tr(self.state.language, "關閉，回到縮圖")),
-                            )
-                            .clicked();
-                    });
-                    if clicked {
-                        actions.push(UiAction::CloseBook);
-                    }
-                    continue;
-                }
-                let i = filtered[row - 1];
-                let full = self.book.as_ref().map(|b| b.name(i)).unwrap_or_default();
-                let short = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_string();
-                let mut clicked = false;
-                ui.horizontal(|ui| {
-                    Self::file_type_icon(ui, EntryKind::Image);
-                    let resp = ui.selectable_label(i == self.page, display_name(&short));
-                    clicked = resp.clicked();
-                    let _ = resp.on_hover_text(display_name(&full));
-                });
-                if clicked {
-                    self.list_seen = i;
-                    actions.push(UiAction::GotoPage(i));
-                }
+        let row_spacing = 2.0;
+        let row_pitch = row_h + row_spacing;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = row_spacing;
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some(page_row) = visible_page_row.filter(|r| self.list_seen != *r) {
+                area = area.vertical_scroll_offset(
+                    (page_row as f32 * row_pitch - ui.available_height() / 2.0).max(0.0),
+                );
+                self.list_seen = page_row;
             }
+
+            area.show_rows(ui, row_h, total, |ui, range| {
+                for row in range {
+                    if row == 0 {
+                        let label = format!(".. ({})", tr(self.state.language, "關閉，回到縮圖"));
+                        if Self::sidebar_list_row(ui, row_h, EntryKind::Folder, &label, false, true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::CloseBook);
+                        }
+                        continue;
+                    }
+                    let i = filtered[row - 1];
+                    let full = self.book.as_ref().map(|b| b.name(i)).unwrap_or_default();
+                    let short = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_string();
+                    let resp = Self::sidebar_list_row(
+                        ui,
+                        row_h,
+                        EntryKind::Image,
+                        &display_name(&short),
+                        i == self.page,
+                        false,
+                    );
+                    let clicked = resp.clicked();
+                    let _ = resp.on_hover_text(display_name(&full));
+                    if clicked {
+                        self.list_seen = i;
+                        actions.push(UiAction::GotoPage(i));
+                    }
+                }
+            });
         });
     }
 }
@@ -7010,6 +7170,7 @@ fn paint_pages(
         x += blank_w;
     }
 
+    let mut prev_rect: Option<egui::Rect> = None;
     for page in pages {
         let sz = page.size * s;
         let y = area.center().y - sz.y / 2.0;
@@ -7018,6 +7179,22 @@ fn paint_pages(
         if rect.intersect(painter.clip_rect()).is_positive() {
             presented.push(page.index);
         }
+        if let Some(left_rect) = prev_rect {
+            // Subtle gutter crease along the seam of an actual two-page spread.
+            let seam_x = rect.left();
+            let seam_top = left_rect.top().max(rect.top());
+            let seam_bottom = left_rect.bottom().min(rect.bottom());
+            if seam_bottom > seam_top {
+                for (half_w, alpha) in [(6.0_f32, 16_u8), (3.0, 28), (1.0, 46)] {
+                    let strip = egui::Rect::from_min_max(
+                        egui::pos2(seam_x - half_w, seam_top),
+                        egui::pos2(seam_x + half_w, seam_bottom),
+                    );
+                    painter.rect_filled(strip, 0.0, egui::Color32::from_black_alpha(alpha));
+                }
+            }
+        }
+        prev_rect = Some(rect);
         if magnifier {
             if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
                 let lens_size = egui::vec2(190.0, 150.0);
@@ -7032,8 +7209,8 @@ fn paint_pages(
                 rotation.paint(painter, page.original, lens, crop);
                 painter.rect_stroke(
                     lens,
-                    2.0,
-                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(50, 130, 255)),
+                    theme::ROUNDING_CONTROL,
+                    egui::Stroke::new(2.0_f32, theme::ACCENT),
                 );
             }
         }
@@ -7081,14 +7258,18 @@ impl eframe::App for App {
         let typing_in_text = ctx.memory(|m| {
             m.has_focus(egui::Id::new(SEARCH_BOX_ID)) || m.has_focus(egui::Id::new(INTERVAL_BOX_ID))
         });
+        // Leave activation keys with focused controls, including when Tab moves focus this frame.
+        let control_owns_activation = icons::control_has_keyboard_focus(ctx)
+            || ctx.input(|input| input.key_pressed(egui::Key::Tab));
+        let settings_was_open = self.about_open || self.playback_settings_open;
         let preview_was_open = self.quick_preview.is_open();
         let preview_entry = self.selected_thumb.and_then(|index| {
             self.entries.get(index).filter(|entry| {
                 entry.kind == EntryKind::Image
                     && browsing
                     && !typing_in_text
-                    && !self.about_open
-                    && !self.playback_settings_open
+                    && !control_owns_activation
+                    && !settings_was_open
             })
         });
         let preview_shortcut = ctx.input_mut(|input| {
@@ -7135,18 +7316,28 @@ impl eframe::App for App {
         if !can_jump_to_page {
             self.page_jump = None;
         } else if self.page_jump.is_none()
+            && !settings_was_open
             && !typing_in_text
             && ctx.input_mut(|i| i.consume_shortcut(&page_jump::SHORTCUT))
         {
             self.open_page_jump();
         }
         let jump_open = self.page_jump.is_some();
-        let overlay_blocks_input = jump_open || preview_blocks_input;
-        if jump_open {
+        let foreground_blocks_input = jump_open || preview_blocks_input;
+        let mut overlay_blocks_input = foreground_blocks_input || settings_was_open;
+        if jump_open || settings_was_open {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = egui::Vec2::ZERO;
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             });
+        }
+        if settings_was_open
+            && !foreground_blocks_input
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.about_open = false;
+            self.playback_settings_open = false;
+            self.playback_error = None;
         }
         let key = |k: egui::Key| {
             !overlay_blocks_input
@@ -7206,8 +7397,7 @@ impl eframe::App for App {
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
 
-        if key(egui::Key::Escape)
-            && (!browsing || ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape)))
+        if key(egui::Key::Escape) && ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape))
         {
             if self.fullscreen {
                 toggle_fullscreen = true;
@@ -7270,7 +7460,7 @@ impl eframe::App for App {
                 self.selected_thumb = sel;
                 self.scroll_to_selected = true;
             }
-            if key(egui::Key::Enter) {
+            if !control_owns_activation && key(egui::Key::Enter) {
                 if let Some(e) = self.selected_thumb.and_then(|i| self.entries.get(i)) {
                     open_selected = Some(e.path.clone());
                 }
@@ -7287,10 +7477,9 @@ impl eframe::App for App {
                     self.notice = Some((format!("影片資訊：{text}"), Instant::now()));
                 }
             }
-            if key(egui::Key::Space) {
+            if !control_owns_activation && key(egui::Key::Space) {
                 self.toggle_video_playback();
-                // 把這次空白鍵「吃掉」：剛點過的按鈕（已取得焦點）不會再被空白鍵多按一次，
-                // 否則會變成「暫停→又繼續」而看起來完全沒反應。
+                // 全域捷徑已處理空白鍵，不再交給其餘控制項。
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
             }
             let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -7330,7 +7519,7 @@ impl eframe::App for App {
         } else if self.book.is_some() {
             let vertical_page_keys = continuous_before && !typing_in_text;
             if plain_key(egui::Key::ArrowRight)
-                || key(egui::Key::Space)
+                || (!control_owns_activation && key(egui::Key::Space))
                 || (vertical_page_keys && plain_key(egui::Key::ArrowDown))
             {
                 self.go_next(ctx, true);
@@ -7567,19 +7756,30 @@ impl eframe::App for App {
             };
         }
 
-        // 暫時性的提示（例如「沒有下一個了」），顯示 2.5 秒
-        let notice_text = match &self.notice {
-            Some((m, t)) if t.elapsed() < Duration::from_millis(2500) => {
-                ctx.request_repaint_after(Duration::from_millis(500));
-                Some(m.clone())
+        // 暫時性的提示（例如「沒有下一個了」），以浮動 Toast 顯示 2.5 秒並於最後 0.4 秒淡出
+        let toast_notice = match &self.notice {
+            Some((m, t)) => {
+                let elapsed = t.elapsed();
+                let total = Duration::from_millis(2500);
+                if elapsed < total {
+                    let remaining = total.saturating_sub(elapsed);
+                    let fade = Duration::from_millis(400);
+                    let alpha = if remaining < fade {
+                        ctx.request_repaint_after(Duration::from_millis(33));
+                        (remaining.as_secs_f32() / fade.as_secs_f32()).clamp(0.0, 1.0)
+                    } else {
+                        ctx.request_repaint_after(remaining.saturating_sub(fade));
+                        1.0
+                    };
+                    Some((localize_message(self.state.language, m), alpha))
+                } else {
+                    None
+                }
             }
-            _ => None,
+            None => None,
         };
-        if notice_text.is_none() {
+        if toast_notice.is_none() {
             self.notice = None;
-        }
-        if let Some(m) = notice_text {
-            status_text = localize_message(self.state.language, &m);
         }
 
         let mut new_page: Option<usize> = None;
@@ -7595,342 +7795,358 @@ impl eframe::App for App {
 
         if !self.fullscreen {
             // ── 選單列 ──
-            egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-                if overlay_blocks_input {
-                    ui.disable();
-                }
-                egui::menu::bar(ui, |ui| {
-                    ui.menu_button(tr(lang, "檔案"), |ui| {
-                        ui.set_min_width(260.0);
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if ui.button(tr(lang, "開啟檔案…  (Ctrl+O)")).clicked() {
-                            want_open_file = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "開啟資料夾…")).clicked() {
-                            want_open_dir = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "重新整理  (F5)")).clicked() {
-                            want_refresh = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "刪除縮圖暫存檔")).clicked() {
-                            self.about_stats = None;
-                            let message = match self.thumbnail_disk_cache.clear() {
-                                Ok(_) => "已清除縮圖暫存檔",
-                                Err(_) => "清除縮圖暫存檔失敗",
-                            };
-                            self.notice = Some((message.to_string(), Instant::now()));
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
-                            self.state.clear_reading_history();
-                            self.validated_read.clear();
-                            self.cancel_pending_finish();
-                            clear_tree_expansion_state(ctx, &self.tree_roots);
-                            self.saved_page = self.page;
-                            self.notice =
-                                Some(("已清除閱覽紀錄與上次位置".to_string(), Instant::now()));
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "關閉並回到縮圖  (Esc)")).clicked() {
-                            close_requested = true;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(tr(lang, "離開")).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button(tr(lang, "檢視"), |ui| {
-                        ui.set_min_width(190.0);
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if ui
-                            .checkbox(&mut self.show_sidebar, tr(lang, "顯示側邊欄"))
-                            .changed()
-                        {
-                            self.state.show_sidebar = Some(self.show_sidebar);
-                            self.state.save();
-                        }
-                        ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
-                        let jump_to_page = egui::Button::new(tr(lang, "跳到頁面…"))
-                            .shortcut_text(ctx.format_shortcut(&page_jump::SHORTCUT));
-                        if ui.add_enabled(can_jump_to_page, jump_to_page).clicked() {
-                            self.open_page_jump();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.menu_button(tr(lang, "閱讀模式"), |ui| {
-                            for (continuous, label) in [(false, "逐頁閱讀"), (true, "直向連續捲動")]
+            egui::TopBottomPanel::top("menu")
+                .frame(theme::chrome_bar_frame())
+                .show(ctx, |ui| {
+                    if overlay_blocks_input {
+                        ui.disable();
+                    }
+                    egui::menu::bar(ui, |ui| {
+                        ui.menu_button(tr(lang, "檔案"), |ui| {
+                            ui.set_min_width(260.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui.button(tr(lang, "開啟檔案…  (Ctrl+O)")).clicked() {
+                                want_open_file = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "開啟資料夾…")).clicked() {
+                                want_open_dir = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "重新整理  (F5)")).clicked() {
+                                want_refresh = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "刪除縮圖暫存檔")).clicked() {
+                                self.about_stats = None;
+                                let message = match self.thumbnail_disk_cache.clear() {
+                                    Ok(_) => "已清除縮圖暫存檔",
+                                    Err(_) => "清除縮圖暫存檔失敗",
+                                };
+                                self.notice = Some((message.to_string(), Instant::now()));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
+                                self.state.clear_reading_history();
+                                self.validated_read.clear();
+                                self.cancel_pending_finish();
+                                clear_tree_expansion_state(ctx, &self.tree_roots);
+                                self.saved_page = self.page;
+                                self.notice =
+                                    Some(("已清除閱覽紀錄與上次位置".to_string(), Instant::now()));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "關閉並回到縮圖  (Esc)")).clicked() {
+                                close_requested = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(tr(lang, "離開")).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.menu_button(tr(lang, "檢視"), |ui| {
+                            ui.set_min_width(190.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui
+                                .checkbox(&mut self.show_sidebar, tr(lang, "顯示側邊欄"))
+                                .changed()
                             {
-                                let choice = ui.radio_value(
-                                    &mut self.state.continuous_reading,
-                                    continuous,
-                                    tr(lang, label),
-                                );
-                                if choice.changed() {
-                                    self.last_view.clear();
-                                    if continuous {
-                                        self.continuous.seek_to(self.page);
-                                    } else {
-                                        *self.continuous_work.lock().unwrap() = None;
-                                        self.reset_pages();
-                                        self.paged_scroll_position = None;
-                                    }
-                                    self.saved_page = usize::MAX;
-                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
-                                    ctx.request_repaint();
-                                }
-                                if choice.clicked() {
-                                    ui.close_menu();
-                                }
+                                self.state.show_sidebar = Some(self.show_sidebar);
+                                self.state.save();
                             }
-                        });
-                        let paged_controls = !self.state.continuous_reading || self.book.is_none();
-                        ui.add_enabled(
-                            paged_controls,
-                            egui::Checkbox::new(&mut self.spread, tr(lang, "雙頁並排  (S)")),
-                        );
-                        ui.add_enabled(
-                            paged_controls,
-                            egui::Checkbox::new(
-                                &mut self.cover_alone,
-                                tr(lang, "封面單獨顯示  (C)"),
-                            ),
-                        );
-                        ui.menu_button(tr(lang, "讀完換作品時"), |ui| {
-                            for (action, label) in [
-                                (FinishAction::None, "無動作"),
-                                (FinishAction::MarkRead, "標記已讀"),
-                                (FinishAction::Recycle, "移到回收桶"),
-                            ] {
-                                if ui
-                                    .radio(self.state.finish_action == action, tr(lang, label))
-                                    .clicked()
+                            ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
+                            let jump_to_page = egui::Button::new(tr(lang, "跳到頁面…"))
+                                .shortcut_text(ctx.format_shortcut(&page_jump::SHORTCUT));
+                            if ui.add_enabled(can_jump_to_page, jump_to_page).clicked() {
+                                self.open_page_jump();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.menu_button(tr(lang, "閱讀模式"), |ui| {
+                                for (continuous, label) in
+                                    [(false, "逐頁閱讀"), (true, "直向連續捲動")]
                                 {
-                                    if self.state.finish_action != action {
-                                        finish_action = Some(action);
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                        ui.add_enabled(
-                            paged_controls,
-                            egui::Checkbox::new(&mut self.rtl, tr(lang, "雙頁由右至左排列  (R)")),
-                        );
-                        ui.separator();
-                        ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
-                            if !paged_controls {
-                                ui.label(tr(lang, "左鍵點畫面上半區回上一頁，下半區到下一頁"));
-                                return;
-                            }
-                            let previous = self.state.mouse_left_button_next;
-                            for (left_next, label) in [
-                                (false, "左鍵上一頁、右鍵下一頁"),
-                                (true, "左鍵下一頁、右鍵上一頁"),
-                            ] {
-                                if ui
-                                    .radio_value(
-                                        &mut self.state.mouse_left_button_next,
-                                        left_next,
+                                    let choice = ui.radio(
+                                        self.state.continuous_reading == continuous,
                                         tr(lang, label),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.close_menu();
+                                    );
+                                    if choice.clicked() {
+                                        self.set_continuous_reading(continuous, ctx);
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
-                            if self.state.mouse_left_button_next != previous {
-                                self.save_due = Some(Instant::now() + Duration::from_secs(1));
-                            }
-                        });
-                        ui.separator();
-                        ui.add_enabled_ui(paged_controls, |ui| {
-                            ui.radio_value(&mut self.fit, Fit::Window, tr(lang, "符合視窗  (1)"));
-                            ui.radio_value(&mut self.fit, Fit::Width, tr(lang, "符合寬度  (2)"));
-                            ui.radio_value(&mut self.fit, Fit::Original, tr(lang, "原始大小  (3)"));
-                            let fixed_zoom = tr(lang, "固定縮放比例");
-                            let label = match self.fit {
-                                Fit::Fixed(percent) => format!("{fixed_zoom} ({percent}%)"),
-                                _ => fixed_zoom.to_owned(),
-                            };
-                            ui.menu_button(label, |ui| {
-                                for percent in FIXED_ZOOM_PRESETS {
-                                    let label = if percent == 100 {
-                                        tr(lang, "100%（重設倍率）").to_owned()
-                                    } else {
-                                        format!("{percent}%")
-                                    };
+                            });
+                            let paged_controls =
+                                !self.state.continuous_reading || self.book.is_none();
+                            ui.add_enabled(
+                                paged_controls,
+                                egui::Checkbox::new(&mut self.spread, tr(lang, "雙頁並排  (S)")),
+                            );
+                            ui.add_enabled(
+                                paged_controls,
+                                egui::Checkbox::new(
+                                    &mut self.cover_alone,
+                                    tr(lang, "封面單獨顯示  (C)"),
+                                ),
+                            );
+                            ui.menu_button(tr(lang, "讀完換作品時"), |ui| {
+                                for (action, label) in [
+                                    (FinishAction::None, "無動作"),
+                                    (FinishAction::MarkRead, "標記已讀"),
+                                    (FinishAction::Recycle, "移到回收桶"),
+                                ] {
                                     if ui
-                                        .radio_value(&mut self.fit, Fit::Fixed(percent), label)
+                                        .radio(self.state.finish_action == action, tr(lang, label))
+                                        .clicked()
+                                    {
+                                        if self.state.finish_action != action {
+                                            finish_action = Some(action);
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            ui.add_enabled(
+                                paged_controls,
+                                egui::Checkbox::new(
+                                    &mut self.rtl,
+                                    tr(lang, "雙頁由右至左排列  (R)"),
+                                ),
+                            );
+                            ui.separator();
+                            ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
+                                if !paged_controls {
+                                    ui.label(tr(lang, "左鍵點畫面上半區回上一頁，下半區到下一頁"));
+                                    return;
+                                }
+                                let previous = self.state.mouse_left_button_next;
+                                for (left_next, label) in [
+                                    (false, "左鍵上一頁、右鍵下一頁"),
+                                    (true, "左鍵下一頁、右鍵上一頁"),
+                                ] {
+                                    if ui
+                                        .radio_value(
+                                            &mut self.state.mouse_left_button_next,
+                                            left_next,
+                                            tr(lang, label),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close_menu();
+                                    }
+                                }
+                                if self.state.mouse_left_button_next != previous {
+                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                                }
+                            });
+                            ui.separator();
+                            ui.add_enabled_ui(paged_controls, |ui| {
+                                ui.radio_value(
+                                    &mut self.fit,
+                                    Fit::Window,
+                                    tr(lang, "符合視窗  (1)"),
+                                );
+                                ui.radio_value(
+                                    &mut self.fit,
+                                    Fit::Width,
+                                    tr(lang, "符合寬度  (2)"),
+                                );
+                                ui.radio_value(
+                                    &mut self.fit,
+                                    Fit::Original,
+                                    tr(lang, "原始大小  (3)"),
+                                );
+                                let fixed_zoom = tr(lang, "固定縮放比例");
+                                let label = match self.fit {
+                                    Fit::Fixed(percent) => format!("{fixed_zoom} ({percent}%)"),
+                                    _ => fixed_zoom.to_owned(),
+                                };
+                                ui.menu_button(label, |ui| {
+                                    for percent in FIXED_ZOOM_PRESETS {
+                                        let label = if percent == 100 {
+                                            tr(lang, "100%（重設倍率）").to_owned()
+                                        } else {
+                                            format!("{percent}%")
+                                        };
+                                        if ui
+                                            .radio_value(&mut self.fit, Fit::Fixed(percent), label)
+                                            .clicked()
+                                        {
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            });
+                            ui.menu_button(tr(lang, "縮放演算法"), |ui| {
+                                for (filter, label) in [
+                                    (Resampling::Linear, "雙線性（快速）"),
+                                    (Resampling::Bicubic, "雙三次（Bicubic）"),
+                                    (Resampling::Lanczos3, "Lanczos3"),
+                                ] {
+                                    if ui
+                                        .radio_value(
+                                            &mut self.state.resampling,
+                                            filter,
+                                            tr(lang, label),
+                                        )
                                         .clicked()
                                     {
                                         ui.close_menu();
                                     }
                                 }
                             });
-                        });
-                        ui.menu_button(tr(lang, "縮放演算法"), |ui| {
-                            for (filter, label) in [
-                                (Resampling::Linear, "雙線性（快速）"),
-                                (Resampling::Bicubic, "雙三次（Bicubic）"),
-                                (Resampling::Lanczos3, "Lanczos3"),
-                            ] {
-                                if ui
-                                    .radio_value(
-                                        &mut self.state.resampling,
-                                        filter,
+                            ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
+                                ui.add_enabled_ui(
+                                    self.book.is_some() && self.video_player.is_none(),
+                                    |ui| {
+                                        for (rotation, label) in [
+                                            (self.rotation.left(), "向左旋轉 90°"),
+                                            (self.rotation.right(), "向右旋轉 90°"),
+                                            (Rotation::default(), "重設旋轉"),
+                                        ] {
+                                            if ui.button(tr(lang, label)).clicked() {
+                                                self.rotation = rotation;
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
+                            ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
+                            ui.separator();
+                            ui.menu_button(tr(lang, "縮圖模式"), |ui| {
+                                for (mode, label) in [
+                                    (ThumbnailMode::Standard, "一般模式"),
+                                    (ThumbnailMode::Compact, "緊密模式"),
+                                ] {
+                                    let choice = ui.radio_value(
+                                        &mut self.state.thumbnail_mode,
+                                        mode,
                                         tr(lang, label),
+                                    );
+                                    if choice.changed() {
+                                        self.scroll_to_selected |= self.selected_thumb.is_some();
+                                        self.save_due =
+                                            Some(Instant::now() + Duration::from_secs(1));
+                                    }
+                                    if choice.clicked() {
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
+                                let previous = self.state.thumbnail_workers;
+                                let capacity = self.thumb_worker_capacity;
+                                if ui
+                                    .selectable_label(
+                                        previous.is_none(),
+                                        format!("{}  ({capacity})", tr(lang, "自動（全速）")),
                                     )
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    self.state.thumbnail_workers = None;
                                 }
-                            }
-                        });
-                        ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
-                            ui.add_enabled_ui(
-                                self.book.is_some() && self.video_player.is_none(),
-                                |ui| {
-                                    for (rotation, label) in [
-                                        (self.rotation.left(), "向左旋轉 90°"),
-                                        (self.rotation.right(), "向右旋轉 90°"),
-                                        (Rotation::default(), "重設旋轉"),
-                                    ] {
-                                        if ui.button(tr(lang, label)).clicked() {
-                                            self.rotation = rotation;
-                                            ui.close_menu();
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
-                        ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
-                        ui.separator();
-                        ui.menu_button(tr(lang, "縮圖模式"), |ui| {
-                            for (mode, label) in [
-                                (ThumbnailMode::Standard, "一般模式"),
-                                (ThumbnailMode::Compact, "緊密模式"),
-                            ] {
-                                let choice = ui.radio_value(
-                                    &mut self.state.thumbnail_mode,
-                                    mode,
-                                    tr(lang, label),
-                                );
-                                if choice.changed() {
-                                    self.scroll_to_selected |= self.selected_thumb.is_some();
+                                let mut count = self.state.thumbnail_worker_count(capacity);
+                                if ui
+                                    .add_enabled(
+                                        capacity > 1,
+                                        egui::Slider::new(&mut count, 1..=capacity)
+                                            .text(tr(lang, "自訂執行緒數")),
+                                    )
+                                    .changed()
+                                {
+                                    self.state.thumbnail_workers = Some(count);
+                                }
+                                if self.state.thumbnail_workers != previous {
+                                    self.job_queue.set_worker_limit(
+                                        self.state.thumbnail_worker_count(capacity),
+                                    );
                                     self.save_due = Some(Instant::now() + Duration::from_secs(1));
                                 }
-                                if choice.clicked() {
-                                    ui.close_menu();
-                                }
+                            });
+                            if ui.button(tr(lang, "全螢幕  (F11)")).clicked() {
+                                toggle_fullscreen = true;
+                                ui.close_menu();
                             }
                         });
-                        ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
-                            let previous = self.state.thumbnail_workers;
-                            let capacity = self.thumb_worker_capacity;
-                            if ui
-                                .selectable_label(
-                                    previous.is_none(),
-                                    format!("{}  ({capacity})", tr(lang, "自動（全速）")),
-                                )
-                                .clicked()
-                            {
-                                self.state.thumbnail_workers = None;
+                        ui.menu_button(tr(lang, "自動播放"), |ui| {
+                            if ui.button(tr(lang, "播放")).clicked() {
+                                self.start_playback(false);
+                                ui.close_menu();
                             }
-                            let mut count = self.state.thumbnail_worker_count(capacity);
-                            if ui
-                                .add_enabled(
-                                    capacity > 1,
-                                    egui::Slider::new(&mut count, 1..=capacity)
-                                        .text(tr(lang, "自訂執行緒數")),
-                                )
-                                .changed()
-                            {
-                                self.state.thumbnail_workers = Some(count);
+                            if ui.button(tr(lang, "逆向播放")).clicked() {
+                                self.start_playback(true);
+                                ui.close_menu();
                             }
-                            if self.state.thumbnail_workers != previous {
-                                self.job_queue
-                                    .set_worker_limit(self.state.thumbnail_worker_count(capacity));
-                                self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                            if ui.button(tr(lang, "停止")).clicked() {
+                                self.stop_playback();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(tr(lang, "播放設定…")).clicked() {
+                                self.playback_interval_text =
+                                    format!("{}", self.playback_interval.as_secs_f32());
+                                self.playback_settings_open = true;
+                                ui.close_menu();
                             }
                         });
-                        if ui.button(tr(lang, "全螢幕  (F11)")).clicked() {
-                            toggle_fullscreen = true;
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(tr(lang, "自動播放"), |ui| {
-                        if ui.button(tr(lang, "播放")).clicked() {
-                            self.start_playback(false);
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "逆向播放")).clicked() {
-                            self.start_playback(true);
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "停止")).clicked() {
-                            self.stop_playback();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(tr(lang, "播放設定…")).clicked() {
-                            self.playback_interval_text =
-                                format!("{}", self.playback_interval.as_secs_f32());
-                            self.playback_settings_open = true;
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(tr(lang, "排序"), |ui| {
-                        ui.set_min_width(180.0);
-                        ui.radio_value(&mut self.sort.key, SortKey::Name, tr(lang, "依檔名"));
-                        ui.radio_value(&mut self.sort.key, SortKey::Type, tr(lang, "依類型"));
-                        ui.radio_value(
-                            &mut self.sort.key,
-                            SortKey::Modified,
-                            tr(lang, "依修改日期"),
-                        );
-                        ui.radio_value(&mut self.sort.key, SortKey::Size, tr(lang, "依檔案大小"));
-                        ui.separator();
-                        ui.radio_value(&mut self.sort.asc, true, tr(lang, "遞增"));
-                        ui.radio_value(&mut self.sort.asc, false, tr(lang, "遞減"));
-                    });
-                    ui.menu_button(tr(lang, "語言"), |ui| {
-                        ui.set_min_width(140.0);
-                        let names = lang.language_names();
-                        ui.radio_value(
-                            &mut self.state.language,
-                            Language::TraditionalChinese,
-                            names[0],
-                        );
-                        ui.radio_value(
-                            &mut self.state.language,
-                            Language::SimplifiedChinese,
-                            names[1],
-                        );
-                        ui.radio_value(&mut self.state.language, Language::English, names[2]);
-                        ui.radio_value(&mut self.state.language, Language::Japanese, names[3]);
-                    });
-                    ui.menu_button(tr(lang, "說明"), |ui| {
-                        if ui.button(tr(lang, "關於 RY MangaReader")).clicked() {
-                            self.about_open = true;
-                            ui.close_menu();
-                        }
-                    });
-                    if self.state.continuous_reading && self.book.is_some() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(tr(lang, "直向連續捲動"));
+                        ui.menu_button(tr(lang, "排序"), |ui| {
+                            ui.set_min_width(180.0);
+                            ui.radio_value(&mut self.sort.key, SortKey::Name, tr(lang, "依檔名"));
+                            ui.radio_value(&mut self.sort.key, SortKey::Type, tr(lang, "依類型"));
+                            ui.radio_value(
+                                &mut self.sort.key,
+                                SortKey::Modified,
+                                tr(lang, "依修改日期"),
+                            );
+                            ui.radio_value(
+                                &mut self.sort.key,
+                                SortKey::Size,
+                                tr(lang, "依檔案大小"),
+                            );
+                            ui.separator();
+                            ui.radio_value(&mut self.sort.asc, true, tr(lang, "遞增"));
+                            ui.radio_value(&mut self.sort.asc, false, tr(lang, "遞減"));
                         });
-                    }
+                        ui.menu_button(tr(lang, "語言"), |ui| {
+                            ui.set_min_width(140.0);
+                            let names = lang.language_names();
+                            ui.radio_value(
+                                &mut self.state.language,
+                                Language::TraditionalChinese,
+                                names[0],
+                            );
+                            ui.radio_value(
+                                &mut self.state.language,
+                                Language::SimplifiedChinese,
+                                names[1],
+                            );
+                            ui.radio_value(&mut self.state.language, Language::English, names[2]);
+                            ui.radio_value(&mut self.state.language, Language::Japanese, names[3]);
+                        });
+                        ui.menu_button(tr(lang, "說明"), |ui| {
+                            if ui.button(tr(lang, "關於 RY MangaReader")).clicked() {
+                                self.about_open = true;
+                                ui.close_menu();
+                            }
+                        });
+                        if self.state.continuous_reading && self.book.is_some() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(tr(lang, "直向連續捲動"));
+                                },
+                            );
+                        }
+                    });
                 });
-            });
             if language_before_menu != self.state.language {
                 self.state.save();
             }
 
+            overlay_blocks_input |= self.about_open || self.playback_settings_open;
             if self.about_open {
                 // 統計數字最多每秒更新一次，避免每一幀都掃描快取目錄。
                 let stale = self
@@ -7954,180 +8170,415 @@ impl eframe::App for App {
                     format_cache_size(bytes),
                     self.thumbnail_disk_cache.directory.display().to_string(),
                 );
+                if !foreground_blocks_input {
+                    theme::paint_modal_backdrop(ctx, "about-backdrop");
+                }
+                let mut still_open = self.about_open;
+                let mut close_clicked = false;
                 egui::Window::new(title)
-                    .open(&mut self.about_open)
+                    .id(egui::Id::new("about-dialog"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .open(&mut still_open)
                     .collapsible(false)
                     .resizable(false)
+                    .movable(false)
+                    .frame(theme::modal_window_frame(ctx))
+                    .fade_in(false)
                     .show(ctx, |ui| {
-                        if overlay_blocks_input {
+                        if foreground_blocks_input {
                             ui.disable();
                         }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         ui.label(body);
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme::primary_button(tr(lang, "關閉"))).clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
+                self.about_open = still_open && !close_clicked;
             }
 
             // ── 狀態列 / 翻頁按鈕 / 頁碼滑桿 ──
-            egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-                if overlay_blocks_input {
-                    ui.disable();
-                }
-                ui.horizontal(|ui| {
-                    if self.video_player.is_some() {
-                        if ui
-                            .button("|<")
-                            .on_hover_text(tr(self.state.language, "上一部影片"))
-                            .clicked()
-                        {
-                            jump = Some(0);
-                        }
-                        if ui
-                            .button(">|")
-                            .on_hover_text(tr(self.state.language, "下一部影片"))
-                            .clicked()
-                        {
-                            jump = Some(3);
-                        }
-                    } else if self.book.is_some() {
-                        if ui
-                            .button("|<")
-                            .on_hover_text(tr(self.state.language, "上一個檔案 / 資料夾"))
-                            .clicked()
-                        {
-                            jump = Some(0);
-                        }
-                        if ui.button("<").clicked() {
-                            jump = Some(1);
-                        }
-                        if ui.button(">").clicked() {
-                            jump = Some(2);
-                        }
-                        if ui
-                            .button(">|")
-                            .on_hover_text(tr(self.state.language, "下一個檔案 / 資料夾"))
-                            .clicked()
-                        {
-                            jump = Some(3);
-                        }
-                    } else if browsing {
-                        if ui
-                            .button("|<")
-                            .on_hover_text(tr(self.state.language, "上一個資料夾"))
-                            .clicked()
-                        {
-                            jump = Some(0);
-                        }
-                        if ui
-                            .button(">|")
-                            .on_hover_text(tr(self.state.language, "下一個資料夾"))
-                            .clicked()
-                        {
-                            jump = Some(3);
-                        }
+            egui::TopBottomPanel::bottom("status")
+                .frame(theme::chrome_bar_frame())
+                .show(ctx, |ui| {
+                    if overlay_blocks_input {
+                        ui.disable();
                     }
-                    if let Some(player) = self.video_player.as_mut() {
-                        if player.duration_ms > 0 {
-                            let duration = player.duration_ms as f32;
-                            let mut fraction =
-                                (player.elapsed_ms() as f32 / duration).clamp(0.0, 1.0);
-                            let width = ui.available_size_before_wrap().x.min(240.0);
-                            let response = ui.add_sized(
-                                egui::vec2(width, 18.0),
-                                egui::Slider::new(&mut fraction, 0.0..=1.0).show_value(false),
-                            );
-                            if response.changed() {
-                                player.seek(fraction);
-                            }
-                            ui.label(format!(
-                                "{} / {}",
-                                format_video_time(player.elapsed_ms()),
-                                format_video_time(player.duration_ms)
-                            ));
-                        }
-                        let mut volume = player.options.audio_volume.get().clamp(0.0, 1.0);
-                        ui.label(tr(self.state.language, "音量"));
-                        let volume_response = ui.add_sized(
-                            egui::vec2(100.0, 18.0),
-                            egui::Slider::new(&mut volume, 0.0_f32..=1.0_f32).show_value(false),
-                        );
-                        if volume_response.changed() {
-                            player.options.set_audio_volume(volume);
-                        }
-                        ui.label(format!("{:.0}%", volume * 100.0));
-                    } else if len > 1 {
-                        let mut slider_page = self.page + 1;
-                        ui.spacing_mut().slider_width = 240.0;
-                        let resp =
-                            ui.add(egui::Slider::new(&mut slider_page, 1..=len).show_value(false));
-                        if resp.changed() {
-                            new_page = Some(slider_page - 1);
-                        }
-                    }
-                    if ui
-                        .selectable_label(self.magnifier_active, "🔍")
-                        .on_hover_text(tr(self.state.language, "切換局部放大鏡（中鍵）"))
-                        .clicked()
-                    {
-                        self.magnifier_active = !self.magnifier_active;
-                    }
-                    let play_label = if let Some(player) = &self.video_player {
-                        if player.player_state.get() == egui_video::PlayerState::Playing {
-                            format!("⏸ {}", tr(self.state.language, "暫停"))
-                        } else {
-                            format!("▶ {}", tr(self.state.language, "繼續"))
-                        }
-                    } else {
-                        match self.playback {
-                            Playback::Forward | Playback::Reverse => {
-                                format!("⏸ {}", tr(self.state.language, "暫停"))
-                            }
-                            Playback::PausedForward | Playback::PausedReverse => {
-                                format!("▶ {}", tr(self.state.language, "繼續"))
-                            }
-                            Playback::Stopped => format!("▶ {}", tr(self.state.language, "播放")),
-                        }
-                    };
-                    if ui.button(play_label).clicked() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // 左區：導覽與播放控制（向量圖示，Windows / macOS 一致）
                         if self.video_player.is_some() {
-                            self.toggle_video_playback();
-                        } else {
-                            self.playback_button();
-                        }
-                    }
-                    if let Some(label) = &page_number_text {
-                        if ui
-                            .button(label)
-                            .on_hover_text(tr(lang, "跳到頁面…"))
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::PrevBook,
+                                false,
+                                tr(lang, "上一部影片"),
+                            )
                             .clicked()
-                        {
-                            self.open_page_jump();
+                            {
+                                jump = Some(0);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::NextBook,
+                                false,
+                                tr(lang, "下一部影片"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(3);
+                            }
+                        } else if self.book.is_some() {
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::PrevBook,
+                                false,
+                                tr(lang, "上一個檔案 / 資料夾"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(0);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::PrevPage,
+                                false,
+                                tr(lang, "上一頁"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(1);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::NextPage,
+                                false,
+                                tr(lang, "下一頁"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(2);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::NextBook,
+                                false,
+                                tr(lang, "下一個檔案 / 資料夾"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(3);
+                            }
+                        } else if browsing {
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::PrevBook,
+                                false,
+                                tr(lang, "上一個資料夾"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(0);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                icons::ControlIcon::NextBook,
+                                false,
+                                tr(lang, "下一個資料夾"),
+                            )
+                            .clicked()
+                            {
+                                jump = Some(3);
+                            }
                         }
-                    }
-                    ui.label(&status_text);
+
+                        // 細隔線
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
+                        ui.painter().line_segment(
+                            [div_rect.center_top(), div_rect.center_bottom()],
+                            egui::Stroke::new(1.0, theme::BORDER_CONTROL),
+                        );
+
+                        let (is_playing, play_tooltip) = if let Some(player) = &self.video_player {
+                            if player.player_state.get() == egui_video::PlayerState::Playing {
+                                (true, tr(lang, "暫停"))
+                            } else {
+                                (false, tr(lang, "繼續"))
+                            }
+                        } else {
+                            match self.playback {
+                                Playback::Forward | Playback::Reverse => (true, tr(lang, "暫停")),
+                                Playback::PausedForward | Playback::PausedReverse => {
+                                    (false, tr(lang, "繼續"))
+                                }
+                                Playback::Stopped => (false, tr(lang, "播放")),
+                            }
+                        };
+                        let play_icon = if is_playing {
+                            icons::ControlIcon::Pause
+                        } else {
+                            icons::ControlIcon::Play
+                        };
+                        if icons::icon_button(ui, play_icon, is_playing, play_tooltip).clicked() {
+                            if self.video_player.is_some() {
+                                self.toggle_video_playback();
+                            } else {
+                                self.playback_button();
+                            }
+                        }
+                        if icons::icon_button(
+                            ui,
+                            icons::ControlIcon::Magnifier,
+                            self.magnifier_active,
+                            tr(lang, "切換局部放大鏡（中鍵）"),
+                        )
+                        .clicked()
+                        {
+                            self.magnifier_active = !self.magnifier_active;
+                        }
+
+                        ui.add_space(6.0);
+
+                        // 中區：影片進度 / 頁碼滑桿 + 可點擊頁碼膠囊
+                        if let Some(player) = self.video_player.as_mut() {
+                            if player.duration_ms > 0 {
+                                let duration = player.duration_ms as f32;
+                                let mut fraction =
+                                    (player.elapsed_ms() as f32 / duration).clamp(0.0, 1.0);
+                                let width = (ui.available_width() - 260.0).clamp(80.0, 220.0);
+                                let response = ui.add_sized(
+                                    egui::vec2(width, 18.0),
+                                    egui::Slider::new(&mut fraction, 0.0..=1.0).show_value(false),
+                                );
+                                if response.changed() {
+                                    player.seek(fraction);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} / {}",
+                                        format_video_time(player.elapsed_ms()),
+                                        format_video_time(player.duration_ms)
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                            let mut volume = player.options.audio_volume.get().clamp(0.0, 1.0);
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(tr(lang, "音量"))
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            let volume_response = ui.add_sized(
+                                egui::vec2(84.0, 18.0),
+                                egui::Slider::new(&mut volume, 0.0_f32..=1.0_f32).show_value(false),
+                            );
+                            if volume_response.changed() {
+                                player.options.set_audio_volume(volume);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{:.0}%", volume * 100.0))
+                                    .monospace()
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        } else if len > 1 {
+                            let mut slider_page = self.page + 1;
+                            let slider_w = (ui.available_width() - 360.0).clamp(80.0, 220.0);
+                            ui.spacing_mut().slider_width = slider_w;
+                            let resp = ui.add(
+                                egui::Slider::new(&mut slider_page, 1..=len).show_value(false),
+                            );
+                            if resp.changed() {
+                                new_page = Some(slider_page - 1);
+                            }
+                        }
+
+                        if let Some(label) = &page_number_text {
+                            let pill = egui::Button::new(
+                                egui::RichText::new(label)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::SURFACE_CONTROL)
+                            .stroke(egui::Stroke::new(1.0, theme::BORDER_CONTROL))
+                            .rounding(egui::Rounding::same(10.0));
+                            let pill = ui.add(pill).on_hover_text(tr(lang, "跳到頁面…"));
+                            icons::show_control_keyboard_focus(ui, &pill, 10.0);
+                            if pill.clicked() {
+                                self.open_page_jump();
+                            }
+                        }
+
+                        // 右區：高頻閱讀模式開關 chip + 截斷顯示的狀態/檔名
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if self.book.is_some() && self.video_player.is_none() {
+                                let is_cont = self.state.continuous_reading;
+                                if icons::mode_chip(
+                                    ui,
+                                    tr(lang, "連續"),
+                                    is_cont,
+                                    tr(lang, "點擊切換逐頁 / 連續捲動"),
+                                )
+                                .clicked()
+                                {
+                                    self.set_continuous_reading(!is_cont, ctx);
+                                }
+                                if !is_cont {
+                                    let fit_label = match self.fit {
+                                        Fit::Window => tr(lang, "視窗").to_owned(),
+                                        Fit::Width => tr(lang, "寬度").to_owned(),
+                                        Fit::Original => tr(lang, "原寸").to_owned(),
+                                        Fit::Fixed(p) => format!("{p}%"),
+                                    };
+                                    if icons::mode_chip(
+                                        ui,
+                                        &fit_label,
+                                        !matches!(self.fit, Fit::Window),
+                                        tr(lang, "點擊切換縮放模式"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.fit = match self.fit {
+                                            Fit::Window => Fit::Width,
+                                            Fit::Width => Fit::Original,
+                                            Fit::Original | Fit::Fixed(_) => Fit::Window,
+                                        };
+                                    }
+                                    if self.spread {
+                                        let dir_label = if self.rtl {
+                                            tr(lang, "右翻")
+                                        } else {
+                                            tr(lang, "左翻")
+                                        };
+                                        if icons::mode_chip(
+                                            ui,
+                                            dir_label,
+                                            self.rtl,
+                                            tr(lang, "點擊切換雙頁方向"),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.rtl = !self.rtl;
+                                        }
+                                    }
+                                    let spread_label = if self.spread {
+                                        tr(lang, "雙頁")
+                                    } else {
+                                        tr(lang, "單頁")
+                                    };
+                                    if icons::mode_chip(
+                                        ui,
+                                        spread_label,
+                                        self.spread,
+                                        tr(lang, "點擊切換單頁 / 雙頁"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.spread = !self.spread;
+                                    }
+                                }
+                            } else if browsing {
+                                if icons::mode_chip(
+                                    ui,
+                                    tr(lang, "側邊欄"),
+                                    self.show_sidebar,
+                                    tr(lang, "點擊顯示 / 隱藏側邊欄"),
+                                )
+                                .clicked()
+                                {
+                                    self.show_sidebar = !self.show_sidebar;
+                                    self.state.show_sidebar = Some(self.show_sidebar);
+                                    self.state.save();
+                                }
+                                let compact = self.state.thumbnail_mode == ThumbnailMode::Compact;
+                                let mode_label = if compact {
+                                    tr(lang, "緊密")
+                                } else {
+                                    tr(lang, "一般")
+                                };
+                                if icons::mode_chip(
+                                    ui,
+                                    mode_label,
+                                    compact,
+                                    tr(lang, "點擊切換縮圖模式"),
+                                )
+                                .clicked()
+                                {
+                                    self.state.thumbnail_mode = if compact {
+                                        ThumbnailMode::Standard
+                                    } else {
+                                        ThumbnailMode::Compact
+                                    };
+                                    self.scroll_to_selected |= self.selected_thumb.is_some();
+                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                                }
+                            }
+
+                            if !status_text.is_empty() && ui.available_width() > 40.0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&status_text)
+                                            .small()
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    });
                 });
-            });
 
             if self.playback_settings_open {
+                if !foreground_blocks_input {
+                    theme::paint_modal_backdrop(ctx, "playback-settings-backdrop");
+                }
                 egui::Window::new(tr(self.state.language, "自動播放設定"))
+                    .id(egui::Id::new("playback-settings-dialog"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
+                    .movable(false)
+                    .default_size(egui::vec2(340.0, 0.0))
+                    .frame(theme::modal_window_frame(ctx))
+                    .fade_in(false)
                     .show(ctx, |ui| {
-                        if overlay_blocks_input {
+                        if foreground_blocks_input {
                             ui.disable();
                         }
-                        ui.label(tr(self.state.language, "每張圖片切換間隔（秒）"));
+                        ui.label(
+                            egui::RichText::new(tr(self.state.language, "每張圖片切換間隔（秒）"))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.playback_interval_text)
-                                .id(egui::Id::new(INTERVAL_BOX_ID)),
+                                .id(egui::Id::new(INTERVAL_BOX_ID))
+                                .desired_width(ui.available_width()),
                         );
                         if let Some(error) = &self.playback_error {
+                            ui.add_space(4.0);
                             ui.colored_label(
-                                egui::Color32::LIGHT_RED,
+                                theme::ERROR_FG,
                                 localize_message(self.state.language, error),
                             );
                         }
-                        ui.horizontal(|ui| {
-                            if ui.button(tr(self.state.language, "套用")).clicked() {
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::primary_button(tr(self.state.language, "套用")))
+                                .clicked()
+                            {
                                 match self.playback_interval_text.trim().parse::<f64>() {
                                     Ok(v) if v.is_finite() && (0.05..=3600.0).contains(&v) => {
                                         self.playback_interval = Duration::from_secs_f64(v);
@@ -8158,6 +8609,7 @@ impl eframe::App for App {
             if self.show_sidebar {
                 let mut save_tree_height = false;
                 egui::SidePanel::left("browser")
+                    .frame(theme::sidebar_frame())
                     .resizable(!preview_open)
                     .default_width(300.0)
                     .min_width(180.0)
@@ -8195,8 +8647,12 @@ impl eframe::App for App {
                             .unwrap_or(total * 0.4)
                             .clamp(100.0, max_tree_height);
                         ui.label(
-                            egui::RichText::new(tr(self.state.language, "樹狀資料夾")).strong(),
+                            egui::RichText::new(tr(self.state.language, "樹狀資料夾"))
+                                .small()
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
                         );
+                        ui.add_space(2.0);
                         ui.push_id("tree", |ui| {
                             egui::ScrollArea::both()
                                 .min_scrolled_height(tree_height)
@@ -8226,20 +8682,29 @@ impl eframe::App for App {
                                 });
                         });
                         let (split_rect, split_response) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 8.0),
+                            egui::vec2(ui.available_width(), 12.0),
                             egui::Sense::drag(),
                         );
-                        if split_response.hovered() || split_response.dragged() {
+                        let split_active = split_response.hovered() || split_response.dragged();
+                        if split_active {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                         }
-                        let split_color = if split_response.hovered() || split_response.dragged() {
-                            ui.visuals().widgets.hovered.fg_stroke.color
-                        } else {
-                            ui.visuals().widgets.noninteractive.fg_stroke.color
-                        };
                         ui.painter().line_segment(
                             [split_rect.left_center(), split_rect.right_center()],
-                            egui::Stroke::new(1.0_f32, split_color),
+                            egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        );
+                        let grip = egui::Rect::from_center_size(
+                            split_rect.center(),
+                            egui::vec2(32.0, 3.0),
+                        );
+                        ui.painter().rect_filled(
+                            grip,
+                            1.5,
+                            if split_active {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_STRONG
+                            },
                         );
                         if split_response.dragged() {
                             tree_height = (tree_height + split_response.drag_delta().y)
@@ -8250,37 +8715,55 @@ impl eframe::App for App {
                             save_tree_height = true;
                         }
                         ui.horizontal(|ui| {
-                            ui.label(tr(self.state.language, "排序"));
-                            ui.selectable_value(
-                                &mut self.sort.key,
-                                SortKey::Name,
-                                tr(self.state.language, "名稱"),
+                            ui.label(
+                                egui::RichText::new(tr(lang, "排序"))
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
                             );
-                            ui.selectable_value(
-                                &mut self.sort.key,
-                                SortKey::Type,
-                                tr(self.state.language, "類型"),
-                            );
-                            ui.selectable_value(
-                                &mut self.sort.key,
-                                SortKey::Modified,
-                                tr(self.state.language, "日期"),
-                            );
-                            ui.selectable_value(
-                                &mut self.sort.key,
-                                SortKey::Size,
-                                tr(self.state.language, "依檔案大小"),
-                            );
-                            let label = if self.sort.asc {
-                                tr(self.state.language, "遞增 ▲")
-                            } else {
-                                tr(self.state.language, "遞減 ▼")
+                            let current_sort_label = match self.sort.key {
+                                SortKey::Name => tr(lang, "依檔名"),
+                                SortKey::Type => tr(lang, "依類型"),
+                                SortKey::Modified => tr(lang, "依修改日期"),
+                                SortKey::Size => tr(lang, "依檔案大小"),
                             };
-                            if ui.button(label).clicked() {
+                            let combo_w = (ui.available_width() - 34.0).max(76.0);
+                            let sort_combo = egui::ComboBox::from_id_salt("sidebar-sort-key")
+                                .width(combo_w)
+                                .selected_text(current_sort_label)
+                                .show_ui(ui, |ui| {
+                                    for (key, label) in [
+                                        (SortKey::Name, "依檔名"),
+                                        (SortKey::Type, "依類型"),
+                                        (SortKey::Modified, "依修改日期"),
+                                        (SortKey::Size, "依檔案大小"),
+                                    ] {
+                                        let option = ui.selectable_value(
+                                            &mut self.sort.key,
+                                            key,
+                                            tr(lang, label),
+                                        );
+                                        icons::show_control_keyboard_focus(
+                                            ui,
+                                            &option,
+                                            theme::ROUNDING_CONTROL,
+                                        );
+                                    }
+                                });
+                            icons::show_control_keyboard_focus(
+                                ui,
+                                &sort_combo.response,
+                                theme::ROUNDING_CONTROL,
+                            );
+                            let (sort_icon, sort_tip) = if self.sort.asc {
+                                (icons::ControlIcon::SortAsc, tr(lang, "遞增"))
+                            } else {
+                                (icons::ControlIcon::SortDesc, tr(lang, "遞減"))
+                            };
+                            if icons::icon_button(ui, sort_icon, false, sort_tip).clicked() {
                                 self.sort.asc = !self.sort.asc;
                             }
                         });
-                        ui.separator();
+                        ui.add_space(2.0);
                         ui.push_id("files", |ui| {
                             self.file_list_ui(ui, &mut actions);
                         });
@@ -8292,6 +8775,9 @@ impl eframe::App for App {
         }
 
         // ── 中央顯示區 ──
+        if settings_was_open != (self.about_open || self.playback_settings_open) {
+            ctx.request_repaint();
+        }
         let has_book = self.book.is_some();
         let continuous = self.state.continuous_reading && has_book;
         let mut nav: Option<Nav> = None;
@@ -8318,9 +8804,11 @@ impl eframe::App for App {
         let mut video_panicked = false; // [video-safety]
         let mut continuous_failed = false;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none().fill(egui::Color32::from_gray(if browsing { 12 } else { 24 })),
-            )
+            .frame(egui::Frame::none().fill(if browsing {
+                theme::CANVAS_BROWSE
+            } else {
+                theme::CANVAS_READ
+            }))
             .show(ctx, |ui| {
                 if overlay_blocks_input {
                     ui.disable();
@@ -8603,6 +9091,9 @@ impl eframe::App for App {
             }
         }
         self.quick_preview.show(ctx, lang);
+        if let Some((message, alpha)) = toast_notice {
+            theme::paint_toast(ctx, &message, alpha, self.fullscreen);
+        }
 
         if (!continuous && pending) || ctx.input(|i| i.viewport().minimized == Some(true)) {
             // The previous view may be drawn while the new pages are still loading.
@@ -8873,19 +9364,17 @@ fn setup_fonts(ctx: &egui::Context) {
             fonts
                 .font_data
                 .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
-            #[cfg(target_os = "macos")]
+            // Keep proportional CJK+Latin baseline consistent across Windows and macOS.
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "cjk".to_owned());
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("cjk".to_owned());
-            }
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cjk".to_owned());
             ctx.set_fonts(fonts);
             return;
         }
@@ -8974,7 +9463,7 @@ fn main() -> eframe::Result<()> {
             setup_fonts(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             macos_open::set_ctx(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::apply_theme(&cc.egui_ctx);
             Ok(Box::new(App::new(arg, cc.egui_ctx.clone())))
         }),
     )
