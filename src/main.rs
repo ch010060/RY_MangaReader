@@ -527,6 +527,54 @@ impl PageImage {
     }
 }
 
+struct AnimationClock {
+    page: usize,
+    started_at: Option<Instant>,
+}
+
+impl AnimationClock {
+    fn new(page: usize) -> Self {
+        Self {
+            page,
+            started_at: None,
+        }
+    }
+
+    fn update(&mut self, page: usize, ready: bool) -> bool {
+        let page_changed = self.page != page;
+        if page_changed {
+            *self = Self::new(page);
+        }
+        if ready {
+            self.started_at.get_or_insert_with(Instant::now);
+        }
+        page_changed
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started_at
+            .map_or(Duration::ZERO, |started_at| started_at.elapsed())
+    }
+}
+
+#[test]
+fn page_animation_waits_for_decode_after_turning() {
+    let mut clock = AnimationClock::new(44);
+    clock.update(44, true);
+    assert!(clock.started_at.is_some());
+
+    assert!(clock.update(45, false));
+    assert!(!clock.update(45, false));
+    assert_eq!(clock.elapsed(), Duration::ZERO);
+
+    let decoded_at = Instant::now();
+    assert!(!clock.update(45, true));
+    let started_at = clock.started_at.unwrap();
+    assert!(started_at >= decoded_at);
+    clock.update(45, true);
+    assert_eq!(clock.started_at, Some(started_at));
+}
+
 /// 頁面的載入狀態：解碼在背景執行緒做，翻頁時不會卡住畫面
 enum Slot {
     Pending(u64),
@@ -4382,9 +4430,7 @@ struct App {
     last_switch: Option<Instant>,
     notice: Option<(String, Instant)>,
     // GIF 動畫播放時鐘
-    anim_start: Instant,
-    anim_page: usize,
-    anim_started: bool,
+    animation_clock: AnimationClock,
     // 縮圖鍵盤操作
     thumb_cols: usize,
     scroll_to_selected: bool,
@@ -4410,6 +4456,14 @@ struct App {
 }
 
 impl App {
+    fn update_animation_clock(&mut self, ready: bool) {
+        if self.animation_clock.update(self.page, ready)
+            && matches!(self.playback, Playback::Forward | Playback::Reverse)
+        {
+            self.playback_due = None;
+        }
+    }
+
     fn start_playback(&mut self, reverse: bool) {
         if self.book.is_none() {
             return;
@@ -4421,9 +4475,7 @@ impl App {
         };
         self.playback_due = None;
         self.playback_key = None;
-        self.anim_start = Instant::now();
-        self.anim_page = self.page;
-        self.anim_started = false;
+        self.animation_clock = AnimationClock::new(self.page);
     }
 
     fn stop_playback(&mut self) {
@@ -4446,9 +4498,7 @@ impl App {
         if matches!(self.playback, Playback::Forward | Playback::Reverse) {
             self.playback_due = None;
             self.playback_key = None;
-            self.anim_start = Instant::now();
-            self.anim_page = self.page;
-            self.anim_started = false;
+            self.animation_clock = AnimationClock::new(self.page);
         } else {
             self.playback_due = None;
         }
@@ -4473,9 +4523,7 @@ impl App {
             self.playback = running;
             self.playback_due = None;
             self.playback_key = None;
-            self.anim_start = Instant::now();
-            self.anim_page = self.page;
-            self.anim_started = false;
+            self.animation_clock = AnimationClock::new(self.page);
         } else {
             self.start_playback(reverse);
         }
@@ -4585,9 +4633,7 @@ impl App {
             nav_start: None,
             last_switch: None,
             notice: None,
-            anim_start: Instant::now(),
-            anim_page: usize::MAX,
-            anim_started: false,
+            animation_clock: AnimationClock::new(usize::MAX),
             thumb_cols: 1,
             scroll_to_selected: false,
             list_seen: usize::MAX,
@@ -5184,9 +5230,7 @@ impl App {
                 .map_or((page, 0.0), |value| value.top),
         );
         self.view_page.store(page, SeqCst);
-        self.anim_page = usize::MAX;
-        self.anim_started = false;
-        self.anim_start = Instant::now();
+        self.animation_clock = AnimationClock::new(usize::MAX);
         self.playback_due = None;
         self.playback_key = None;
         self.saved_page = usize::MAX; // 強制存一次
@@ -7050,21 +7094,12 @@ impl eframe::App for App {
         };
         let mut frames = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        // 換頁時，GIF 動畫從頭開始播
-        if self.page != self.anim_page {
-            self.anim_page = self.page;
-            self.anim_start = Instant::now();
-            self.anim_started = false;
-            if matches!(self.playback, Playback::Forward | Playback::Reverse) {
-                self.playback_due = None;
-            }
-        }
-        let visible_ready = order
-            .iter()
-            .all(|i| matches!(self.cache.get(i), Some(Slot::Ready(_))));
-        if visible_ready && !self.anim_started {
-            self.anim_start = Instant::now();
-            self.anim_started = true;
+        if !continuous_before {
+            let visible_ready = !order.is_empty()
+                && order
+                    .iter()
+                    .all(|i| matches!(self.cache.get(i), Some(Slot::Ready(_))));
+            self.update_animation_clock(visible_ready);
         }
         let mut repaint_in: Option<Duration> = None;
         let mut pending = false;
@@ -7072,7 +7107,7 @@ impl eframe::App for App {
             match self.cache.get(i) {
                 Some(Slot::Ready(p)) => {
                     let looping = !matches!(self.playback, Playback::Forward | Playback::Reverse);
-                    let (tex, next) = p.frame_at(self.anim_start.elapsed(), looping);
+                    let (tex, next) = p.frame_at(self.animation_clock.elapsed(), looping);
                     frames.push((*i, tex.clone(), p.original_size));
                     if let Some(d) = next {
                         repaint_in = Some(match repaint_in {
@@ -8349,9 +8384,7 @@ impl eframe::App for App {
                 if self.playback_key.as_ref() != Some(&key) {
                     self.playback_key = Some(key);
                     self.playback_due = None;
-                    self.anim_page = self.page;
-                    self.anim_start = Instant::now();
-                    self.anim_started = false;
+                    self.animation_clock = AnimationClock::new(self.page);
                 }
 
                 let ready = pages
@@ -8367,9 +8400,7 @@ impl eframe::App for App {
                         }
                         self.playback_due = None;
                         self.playback_key = None;
-                        self.anim_page = self.page;
-                        self.anim_start = now;
-                        self.anim_started = false;
+                        self.animation_clock = AnimationClock::new(self.page);
                         ctx.request_repaint();
                     } else if self.playback_due.is_none() {
                         let animation_duration = pages

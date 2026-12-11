@@ -287,6 +287,9 @@ impl App {
             } else {
                 None
             };
+            let current_page_ready = visible.contains(&self.page)
+                && matches!(self.cache.get(&self.page), Some(Slot::Ready(_)));
+            self.update_animation_clock(current_page_ready);
             let nav =
                 self.paint_continuous_pages(ui, region, visible, presented, show_file_info, click);
             (
@@ -325,7 +328,7 @@ impl App {
                 let Some(Slot::Ready(image)) = self.cache.get(&page) else {
                     return None;
                 };
-                let (texture, next) = image.frame_at(self.anim_start.elapsed(), looping);
+                let (texture, next) = image.frame_at(self.animation_clock.elapsed(), looping);
                 if let Some(next) = next {
                     ctx.request_repaint_after(next.max(Duration::from_millis(5)));
                 }
