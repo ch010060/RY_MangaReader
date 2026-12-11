@@ -279,13 +279,13 @@ impl ContinuousToc {
         let painter = ui.painter();
         if selected {
             painter.rect_filled(card, 6.0, theme::accent_soft());
-            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.5, theme::ACCENT));
+            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.5_f32, theme::ACCENT));
         } else if response.hovered() || response.has_focus() {
             painter.rect_filled(card, 6.0, theme::SURFACE_HOVER);
-            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.0, theme::BORDER_CONTROL));
+            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.0_f32, theme::BORDER_CONTROL));
         } else {
             painter.rect_filled(card, 6.0, theme::SURFACE_CARD);
-            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
+            painter.rect_stroke(card, 6.0, egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
         }
         let preview = egui::Rect::from_center_size(
             egui::pos2(card.center().x, card.top() + 60.0),

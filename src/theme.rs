@@ -101,7 +101,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = SURFACE_SIDEBAR;
     visuals.window_fill = SURFACE_CHROME;
-    visuals.window_stroke = egui::Stroke::new(1.0, BORDER_CONTROL);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_CONTROL);
     visuals.window_rounding = egui::Rounding::same(ROUNDING_WINDOW);
     visuals.window_shadow = egui::epaint::Shadow {
         offset: egui::vec2(0.0, 6.0),
@@ -125,41 +125,41 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
     visuals.hyperlink_color = ACCENT_TEXT;
     visuals.selection = egui::style::Selection {
         bg_fill: ACCENT_SELECTION_BG,
-        stroke: egui::Stroke::new(1.0, ACCENT_TEXT),
+        stroke: egui::Stroke::new(1.0_f32, ACCENT_TEXT),
     };
 
     let control_rounding = egui::Rounding::same(ROUNDING_CONTROL);
 
     visuals.widgets.noninteractive.bg_fill = SURFACE_SIDEBAR;
     visuals.widgets.noninteractive.weak_bg_fill = SURFACE_SIDEBAR;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_SECONDARY);
     visuals.widgets.noninteractive.rounding = control_rounding;
 
     visuals.widgets.inactive.bg_fill = SURFACE_CONTROL;
     visuals.widgets.inactive.weak_bg_fill = SURFACE_CONTROL;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_CONTROL);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_CONTROL);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.rounding = control_rounding;
 
     visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
     visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.hovered.rounding = control_rounding;
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = SURFACE_ACTIVE;
     visuals.widgets.active.weak_bg_fill = SURFACE_ACTIVE;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.active.rounding = control_rounding;
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = SURFACE_HOVER;
     visuals.widgets.open.weak_bg_fill = SURFACE_HOVER;
-    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, accent_border());
-    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, accent_border());
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.open.rounding = control_rounding;
 
     style.visuals = visuals;
@@ -248,7 +248,7 @@ pub(crate) fn paint_toast(ctx: &egui::Context, message: &str, alpha: f32, fullsc
             );
             egui::Frame::none()
                 .fill(bg)
-                .stroke(egui::Stroke::new(1.0, border))
+                .stroke(egui::Stroke::new(1.0_f32, border))
                 .rounding(egui::Rounding::same(16.0))
                 .inner_margin(egui::Margin::symmetric(14.0, 6.0))
                 .shadow(egui::epaint::Shadow {
@@ -283,7 +283,7 @@ pub(crate) fn paint_modal_backdrop(ctx: &egui::Context, id: &str) {
 pub(crate) fn modal_window_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.style())
         .fill(SURFACE_CHROME)
-        .stroke(egui::Stroke::new(1.0, BORDER_CONTROL))
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_CONTROL))
         .rounding(egui::Rounding::same(ROUNDING_WINDOW))
         .inner_margin(egui::Margin::same(16.0))
 }
@@ -291,7 +291,7 @@ pub(crate) fn modal_window_frame(ctx: &egui::Context) -> egui::Frame {
 pub(crate) fn primary_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
         .fill(ACCENT)
-        .stroke(egui::Stroke::new(1.0, ACCENT))
+        .stroke(egui::Stroke::new(1.0_f32, ACCENT))
         .rounding(egui::Rounding::same(ROUNDING_CONTROL))
 }
 

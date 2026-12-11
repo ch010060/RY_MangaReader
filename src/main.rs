@@ -6319,7 +6319,7 @@ impl App {
                 egui::pos2(ui.min_rect().left(), ui.cursor().top()),
                 egui::pos2(ui.max_rect().right(), ui.cursor().top()),
             ],
-            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+            egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
         );
         ui.add_space(2.0);
 
@@ -6744,7 +6744,7 @@ impl App {
                 painter.rect_stroke(
                     rect,
                     theme::ROUNDING_CONTROL,
-                    egui::Stroke::new(1.0, theme::accent_border()),
+                    egui::Stroke::new(1.0_f32, theme::accent_border()),
                 );
             } else if response.hovered() {
                 painter.rect_filled(rect, theme::ROUNDING_CONTROL, theme::SURFACE_HOVER);
@@ -8301,7 +8301,7 @@ impl eframe::App for App {
                             ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
                         ui.painter().line_segment(
                             [div_rect.center_top(), div_rect.center_bottom()],
-                            egui::Stroke::new(1.0, theme::BORDER_CONTROL),
+                            egui::Stroke::new(1.0_f32, theme::BORDER_CONTROL),
                         );
 
                         let (is_playing, play_tooltip) = if let Some(player) = &self.video_player {
@@ -8409,7 +8409,7 @@ impl eframe::App for App {
                                     .color(theme::TEXT_PRIMARY),
                             )
                             .fill(theme::SURFACE_CONTROL)
-                            .stroke(egui::Stroke::new(1.0, theme::BORDER_CONTROL))
+                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_CONTROL))
                             .rounding(egui::Rounding::same(10.0));
                             let pill = ui.add(pill).on_hover_text(tr(lang, "跳到頁面…"));
                             icons::show_control_keyboard_focus(ui, &pill, 10.0);
