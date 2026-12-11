@@ -6187,12 +6187,17 @@ impl App {
                     .thumb_scroll
                     .as_ref()
                     .map_or(0.0, |scroll| scroll.inner.y);
+                let preserve_partial = cols == self.thumb_cols
+                    && self.thumb_scroll.as_ref().is_some_and(|scroll| {
+                        (scroll.inner_rect.height() - viewport_size.y).abs() < 1.0
+                    });
                 let grid_height = rows as f32 * cell_h;
                 let offset = restore_thumbnail_offset(
                     previous,
                     viewport_size.y,
                     top..top + cell_h,
                     grid_height,
+                    preserve_partial,
                 );
                 // On the first frame back, use the saved position (or reveal the current page).
                 let id = ui.make_persistent_id(egui::Id::new(THUMB_GRID_SCROLL));
@@ -6833,9 +6838,16 @@ fn restore_thumbnail_offset(
     height: f32,
     target: std::ops::Range<f32>,
     grid_height: f32,
+    preserve_partial: bool,
 ) -> f32 {
     let maximum = (grid_height - height).max(0.0);
     let previous = previous.clamp(0.0, maximum);
+    // Keep deliberately clipped thumbnails in place until the viewport reflows.
+    if !preserve_partial {
+        return previous
+            .clamp((target.end - height).min(target.start), target.start)
+            .min(maximum);
+    }
     if target.end <= previous {
         target.start
     } else if target.start >= previous + height {
@@ -6861,7 +6873,8 @@ mod reader_continuity_tests {
                     0.0,
                     height,
                     tile_top..tile_top + cell.y,
-                    rows as f32 * cell.y
+                    rows as f32 * cell.y,
+                    false,
                 ),
                 expected_offset
             );
@@ -6871,21 +6884,31 @@ mod reader_continuity_tests {
     #[test]
     fn returning_reuses_the_grid_offset_or_reveals_the_selected_row() {
         assert_eq!(
-            restore_thumbnail_offset(400.0, 250.0, 360.0..500.0, 1800.0),
+            restore_thumbnail_offset(400.0, 250.0, 360.0..500.0, 1800.0, true),
             400.0
         );
         assert_eq!(
-            restore_thumbnail_offset(400.0, 250.0, 810.0..950.0, 1800.0),
+            restore_thumbnail_offset(400.0, 250.0, 810.0..950.0, 1800.0, true),
             700.0
         );
         assert_eq!(
-            restore_thumbnail_offset(400.0, 250.0, 130.0..270.0, 1800.0),
+            restore_thumbnail_offset(400.0, 250.0, 130.0..270.0, 1800.0, true),
             130.0
         );
         assert_eq!(
-            restore_thumbnail_offset(900.0, 300.0, 550.0..690.0, 690.0),
+            restore_thumbnail_offset(900.0, 300.0, 550.0..690.0, 690.0, true),
             390.0
         );
+    }
+
+    #[test]
+    fn returning_after_reflow_fully_reveals_a_partially_visible_thumbnail() {
+        for (preserve_partial, expected) in [(true, 0.0), (false, 154.0)] {
+            assert_eq!(
+                restore_thumbnail_offset(0.0, 646.0, 640.0..800.0, 800.0, preserve_partial),
+                expected
+            );
+        }
     }
 
     #[test]
