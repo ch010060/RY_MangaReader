@@ -4472,7 +4472,7 @@ struct App {
     res_rx: Receiver<ThumbResult>,
     selected_thumb: Option<usize>,
     quick_preview: quick_preview::QuickPreview,
-    thumb_scroll_position: Option<(egui::Id, egui::Vec2)>,
+    thumb_scroll: Option<egui::scroll_area::ScrollAreaOutput<egui::Vec2>>,
     search_query: String,
     /// 壓縮檔內搜尋結果的快取：(搜尋字串, 書的代號, 符合的頁碼)
     archive_filter: Option<(String, u64, Vec<usize>)>,
@@ -4687,7 +4687,7 @@ impl App {
             res_rx,
             selected_thumb: None,
             quick_preview: quick_preview::QuickPreview::default(),
-            thumb_scroll_position: None,
+            thumb_scroll: None,
             search_query: String::new(),
             archive_filter: None,
             about_stats: None,
@@ -6104,7 +6104,12 @@ impl App {
         }
     }
 
-    fn thumbs_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    fn thumbs_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<UiAction>,
+        restoring_preview: bool,
+    ) {
         let dir_text = self
             .browse_dir
             .as_ref()
@@ -6146,7 +6151,18 @@ impl App {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         let previous_style = apply_page_scrollbar_style(ui);
-        let scroll = egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical();
+        if restoring_preview
+            && self
+                .thumb_scroll
+                .as_ref()
+                .is_some_and(|scroll| scroll.content_size.y > scroll.inner_rect.height())
+        {
+            // The reset scroll state forgets the bar was visible. Reserve its width on return.
+            area =
+                area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+        }
+        let scroll = area
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 // Compact tiles fit within the viewport, including when the scrollbar takes space.
@@ -6358,7 +6374,7 @@ impl App {
                 }
                 viewport.min.to_vec2()
             });
-        self.thumb_scroll_position = Some((scroll.id, scroll.inner));
+        self.thumb_scroll = Some(scroll);
         restore_ui_style(ui, previous_style);
     }
 
@@ -6934,11 +6950,11 @@ impl eframe::App for App {
                         _ => None,
                     };
                     self.quick_preview.open(entry.path.clone(), thumbnail);
-                    if let Some((id, offset)) = self.thumb_scroll_position {
+                    if let Some(previous) = &self.thumb_scroll {
                         // Keep the rendered offset and stop any in-flight scroll animation or momentum.
                         let mut scroll = egui::scroll_area::State::default();
-                        scroll.offset = offset;
-                        scroll.store(ctx, id);
+                        scroll.offset = previous.inner;
+                        scroll.store(ctx, previous.id);
                     }
                 }
             }
@@ -6947,6 +6963,8 @@ impl eframe::App for App {
         }
         self.quick_preview.poll(ctx);
         let preview_open = self.quick_preview.is_open();
+        let preview_blocks_input = preview_was_open || preview_open;
+        self.quick_preview.discard_scroll(ctx, preview_blocks_input);
         if preview_open != preview_was_open {
             ctx.request_repaint();
         }
@@ -6960,8 +6978,9 @@ impl eframe::App for App {
         {
             self.open_page_jump();
         }
-        let overlay_blocks_input = self.page_jump.is_some() || preview_was_open || preview_open;
-        if overlay_blocks_input {
+        let jump_open = self.page_jump.is_some();
+        let overlay_blocks_input = jump_open || preview_blocks_input;
+        if jump_open {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = egui::Vec2::ZERO;
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -8148,7 +8167,7 @@ impl eframe::App for App {
                 }
                 if browsing {
                     if !preview_open {
-                        self.thumbs_ui(ui, &mut actions);
+                        self.thumbs_ui(ui, &mut actions, preview_was_open);
                     }
                     return;
                 }

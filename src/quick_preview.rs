@@ -52,6 +52,7 @@ pub(crate) fn shortcut(events: &[egui::Event], open: bool, can_open: bool) -> Sh
 #[derive(Default)]
 pub(crate) struct QuickPreview {
     visible: Option<Preview>,
+    discard_wheel_tail: bool,
     // Only one decode runs at a time. Switching images while it runs replaces the pending request.
     decoding: Option<(PathBuf, Receiver<Option<egui::ColorImage>>)>,
 }
@@ -63,6 +64,30 @@ struct Preview {
 }
 
 impl QuickPreview {
+    pub(crate) fn discard_scroll(&mut self, ctx: &egui::Context, blocked: bool) {
+        let discarded = ctx.input_mut(|input| {
+            if blocked {
+                self.discard_wheel_tail = true;
+            } else if input.raw_scroll_delta != egui::Vec2::ZERO
+                || input.smooth_scroll_delta == egui::Vec2::ZERO
+            {
+                self.discard_wheel_tail = false;
+            }
+            if !self.discard_wheel_tail {
+                return false;
+            }
+
+            // egui carries unapplied wheel input over to later frames for smooth scrolling.
+            let discarded = input.smooth_scroll_delta != egui::Vec2::ZERO;
+            input.raw_scroll_delta = egui::Vec2::ZERO;
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+            discarded
+        });
+        if discarded {
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.visible.is_some()
     }
@@ -207,5 +232,39 @@ mod tests {
         };
         assert_eq!(shortcut(&[escape.clone()], true, false), Shortcut::Close);
         assert_eq!(shortcut(&[escape], false, true), Shortcut::None);
+    }
+
+    #[test]
+    fn preview_wheel_motion_does_not_carry_over_to_the_grid() {
+        let ctx = egui::Context::default();
+        let mut preview = QuickPreview::default();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 25.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (time, blocked, events) in [
+            (0.0, true, vec![wheel.clone()]),
+            (0.016, false, vec![]),
+            (0.032, false, vec![wheel]),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    preview.discard_scroll(ctx, blocked);
+                    let (raw, smooth) =
+                        ctx.input(|input| (input.raw_scroll_delta, input.smooth_scroll_delta));
+                    if time < 0.032 {
+                        assert_eq!((raw, smooth), (egui::Vec2::ZERO, egui::Vec2::ZERO));
+                    } else {
+                        assert!(raw.y > 0.0 && smooth.y > 0.0);
+                    }
+                },
+            );
+        }
     }
 }
