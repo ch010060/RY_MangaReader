@@ -6163,39 +6163,42 @@ impl App {
                 4.0,
             )
         };
-        let outer_width = ui.available_width();
         let n = self.entries.len();
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         let previous_style = apply_page_scrollbar_style(ui);
+        let viewport_size = ui.available_size();
+        let scrollbar_width = if compact {
+            ui.spacing().scroll.allocated_width()
+        } else {
+            0.0
+        };
+        let (cols, rows) = thumbnail_grid_size(
+            n,
+            viewport_size,
+            egui::vec2(cell_w, cell_h),
+            scrollbar_width,
+        );
         let mut area = egui::ScrollArea::vertical().id_salt(THUMB_GRID_SCROLL);
         if std::mem::take(&mut self.restore_thumb_on_return) {
             if let Some(selected) = self.selected_thumb.filter(|&index| index < n) {
-                let height = ui.available_height();
-                let full_cols = ((outer_width / cell_w).floor() as usize).max(1);
-                let needs_bar = n.div_ceil(full_cols) as f32 * cell_h > height;
-                let grid_width = if compact && needs_bar {
-                    outer_width - ui.spacing().scroll.allocated_width()
-                } else {
-                    outer_width
-                };
-                let cols = ((grid_width / cell_w).floor() as usize).max(1);
                 let top = (selected / cols) as f32 * cell_h;
                 let previous = self
                     .thumb_scroll
                     .as_ref()
                     .map_or(0.0, |scroll| scroll.inner.y);
+                let grid_height = rows as f32 * cell_h;
                 let offset = restore_thumbnail_offset(
                     previous,
-                    height,
+                    viewport_size.y,
                     top..top + cell_h,
-                    n.div_ceil(cols) as f32 * cell_h,
+                    grid_height,
                 );
                 // On the first frame back, use the saved position (or reveal the current page).
                 let id = ui.make_persistent_id(egui::Id::new(THUMB_GRID_SCROLL));
                 egui::scroll_area::State::default().store(ui.ctx(), id);
                 area = area.vertical_scroll_offset(offset);
-                if needs_bar {
+                if grid_height > viewport_size.y {
                     area = area.scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                     );
@@ -6215,16 +6218,14 @@ impl App {
         let scroll = area
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
-                // Compact tiles fit within the viewport, including when the scrollbar takes space.
+                // Keep the row count stable while the compact grid's scrollbar animates.
                 let (avail_w, cell_w) = if compact {
                     let width = ui.available_width();
-                    (width, cell_w.min(width.max(1.0)))
+                    (width, cell_w.min((width / cols as f32).max(1.0)))
                 } else {
-                    (outer_width, cell_w)
+                    (viewport_size.x, cell_w)
                 };
-                let cols = ((avail_w / cell_w).floor() as usize).max(1);
                 self.thumb_cols = cols;
-                let rows = n.div_ceil(cols);
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(avail_w, rows as f32 * cell_h),
                     egui::Sense::hover(),
@@ -6810,6 +6811,23 @@ struct PaintPage {
 const THUMB_GRID_SCROLL: &str = "thumbnail-grid";
 const PAGED_READER_SCROLL: &str = "paged-reader";
 
+fn thumbnail_grid_size(
+    count: usize,
+    viewport: egui::Vec2,
+    cell: egui::Vec2,
+    scrollbar_width: f32,
+) -> (usize, usize) {
+    let columns_at_width = |width: f32| ((width / cell.x).floor() as usize).max(1);
+    let columns = columns_at_width(viewport.x);
+    let rows = count.div_ceil(columns);
+    if scrollbar_width > 0.0 && rows as f32 * cell.y > viewport.y {
+        let columns = columns_at_width(viewport.x - scrollbar_width);
+        (columns, count.div_ceil(columns))
+    } else {
+        (columns, rows)
+    }
+}
+
 fn restore_thumbnail_offset(
     previous: f32,
     height: f32,
@@ -6830,6 +6848,25 @@ fn restore_thumbnail_offset(
 #[cfg(test)]
 mod reader_continuity_tests {
     use super::*;
+
+    #[test]
+    fn resizing_across_the_compact_scrollbar_threshold_reveals_the_last_tile() {
+        let cell = egui::vec2(101.625, 160.0);
+        for (height, expected, expected_offset) in [(670.0, (10, 4), 0.0), (638.0, (9, 5), 162.0)] {
+            let (cols, rows) = thumbnail_grid_size(40, egui::vec2(1020.0, height), cell, 17.0);
+            let tile_top = (39 / cols) as f32 * cell.y;
+            assert_eq!((cols, rows), expected);
+            assert_eq!(
+                restore_thumbnail_offset(
+                    0.0,
+                    height,
+                    tile_top..tile_top + cell.y,
+                    rows as f32 * cell.y
+                ),
+                expected_offset
+            );
+        }
+    }
 
     #[test]
     fn returning_reuses_the_grid_offset_or_reveals_the_selected_row() {
