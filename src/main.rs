@@ -4146,11 +4146,12 @@ impl Fit {
     }
 }
 
-fn reader_zoom_wheel(input: &egui::InputState, panel: egui::Rect) -> f32 {
-    if !input
-        .pointer
-        .hover_pos()
-        .is_some_and(|pos| panel.contains(pos))
+fn reader_zoom_wheel(input: &egui::InputState, panel: egui::Rect, page_jump_open: bool) -> f32 {
+    if page_jump_open
+        || !input
+            .pointer
+            .hover_pos()
+            .is_some_and(|pos| panel.contains(pos))
     {
         return 0.0;
     }
@@ -4267,10 +4268,11 @@ mod zoom_tests {
     fn only_control_wheel_over_the_reader_changes_zoom() {
         let ctx = egui::Context::default();
         let panel = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 100.0));
-        for (pointer, modifiers, expected) in [
-            (egui::pos2(20.0, 20.0), egui::Modifiers::CTRL, 1.0),
-            (egui::pos2(20.0, 20.0), egui::Modifiers::NONE, 0.0),
-            (egui::pos2(2.0, 2.0), egui::Modifiers::CTRL, 0.0),
+        for (pointer, modifiers, page_jump_open, expected) in [
+            (egui::pos2(20.0, 20.0), egui::Modifiers::CTRL, false, 1.0),
+            (egui::pos2(20.0, 20.0), egui::Modifiers::NONE, false, 0.0),
+            (egui::pos2(2.0, 2.0), egui::Modifiers::CTRL, false, 0.0),
+            (egui::pos2(20.0, 20.0), egui::Modifiers::CTRL, true, 0.0),
         ] {
             let events = vec![
                 egui::Event::PointerMoved(pointer),
@@ -4286,7 +4288,10 @@ mod zoom_tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    assert_eq!(ctx.input(|input| reader_zoom_wheel(input, panel)), expected);
+                    assert_eq!(
+                        ctx.input(|input| reader_zoom_wheel(input, panel, page_jump_open)),
+                        expected
+                    );
                 },
             );
         }
@@ -8165,7 +8170,7 @@ impl eframe::App for App {
                     return;
                 }
 
-                let wheel_zoom = ctx.input(|input| reader_zoom_wheel(input, panel));
+                let wheel_zoom = ctx.input(|input| reader_zoom_wheel(input, panel, page_jump_open));
                 let spread_enabled = self.spread;
                 let cover_blank =
                     spread_enabled && self.cover_alone && self.page == 0 && frames.len() == 1;
