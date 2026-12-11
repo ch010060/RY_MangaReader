@@ -26,6 +26,7 @@ mod file_info;
 mod image_display;
 mod jpeg_xl;
 mod page_jump;
+mod quick_preview;
 mod reader_layout;
 mod work_completion;
 
@@ -337,6 +338,19 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
         format,
         preview_only,
     } = decode_dynamic(bytes)?;
+    let (frame, original_size) = texture_color_image(img);
+    Ok(DecodedPage {
+        frames: vec![(frame, Duration::ZERO)],
+        file_info: FileInfo {
+            image_format: Some(format),
+            ..FileInfo::default()
+        },
+        preview_only,
+        original_size,
+    })
+}
+
+fn texture_color_image(img: image::DynamicImage) -> (egui::ColorImage, Option<egui::Vec2>) {
     let (img, original_size) = if img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE
     {
         let original_size = egui::vec2(img.width() as f32, img.height() as f32);
@@ -354,15 +368,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
     let rgba = img.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let frame = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Ok(DecodedPage {
-        frames: vec![(frame, Duration::ZERO)],
-        file_info: FileInfo {
-            image_format: Some(format),
-            ..FileInfo::default()
-        },
-        preview_only,
-        original_size,
-    })
+    (frame, original_size)
 }
 
 /// 多畫格 GIF → 每個畫格的圖片與停留時間；單畫格或解不開時回傳 None（改走一般路徑）
@@ -3168,6 +3174,9 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "載入中…") => "正在加载…",
         (Language::English, "載入中…") => "Loading…",
         (Language::Japanese, "載入中…") => "読み込み中…",
+        (Language::SimplifiedChinese, "無法預覽圖片") => "无法预览图片",
+        (Language::English, "無法預覽圖片") => "Could not preview the image",
+        (Language::Japanese, "無法預覽圖片") => "画像をプレビューできません",
         (Language::SimplifiedChinese, "縮圖大小") => "缩略图大小",
         (Language::English, "縮圖大小") => "Thumbnail Size",
         (Language::SimplifiedChinese, "縮圖模式") => "缩略图模式",
@@ -4462,6 +4471,8 @@ struct App {
     thumb_worker_capacity: usize,
     res_rx: Receiver<ThumbResult>,
     selected_thumb: Option<usize>,
+    quick_preview: quick_preview::QuickPreview,
+    thumb_scroll: Option<egui::scroll_area::ScrollAreaOutput<egui::Vec2>>,
     search_query: String,
     /// 壓縮檔內搜尋結果的快取：(搜尋字串, 書的代號, 符合的頁碼)
     archive_filter: Option<(String, u64, Vec<usize>)>,
@@ -4675,6 +4686,8 @@ impl App {
             thumb_worker_capacity,
             res_rx,
             selected_thumb: None,
+            quick_preview: quick_preview::QuickPreview::default(),
+            thumb_scroll: None,
             search_query: String::new(),
             archive_filter: None,
             about_stats: None,
@@ -5072,6 +5085,7 @@ impl App {
 
     fn open_path_inner(&mut self, path: PathBuf) {
         self.page_jump = None;
+        self.quick_preview.close();
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -6090,7 +6104,12 @@ impl App {
         }
     }
 
-    fn thumbs_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    fn thumbs_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<UiAction>,
+        restoring_preview: bool,
+    ) {
         let dir_text = self
             .browse_dir
             .as_ref()
@@ -6132,7 +6151,18 @@ impl App {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         let previous_style = apply_page_scrollbar_style(ui);
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical();
+        if restoring_preview
+            && self
+                .thumb_scroll
+                .as_ref()
+                .is_some_and(|scroll| scroll.content_size.y > scroll.inner_rect.height())
+        {
+            // The reset scroll state forgets the bar was visible. Reserve its width on return.
+            area =
+                area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+        }
+        let scroll = area
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 // Compact tiles fit within the viewport, including when the scrollbar takes space.
@@ -6342,7 +6372,9 @@ impl App {
                         self.selected_thumb = None;
                     }
                 }
+                viewport.min.to_vec2()
             });
+        self.thumb_scroll = Some(scroll);
         restore_ui_style(ui, previous_style);
     }
 
@@ -6890,6 +6922,52 @@ impl eframe::App for App {
         let typing_in_text = ctx.memory(|m| {
             m.has_focus(egui::Id::new(SEARCH_BOX_ID)) || m.has_focus(egui::Id::new(INTERVAL_BOX_ID))
         });
+        let preview_was_open = self.quick_preview.is_open();
+        let preview_entry = self.selected_thumb.and_then(|index| {
+            self.entries.get(index).filter(|entry| {
+                entry.kind == EntryKind::Image
+                    && browsing
+                    && !typing_in_text
+                    && !self.about_open
+                    && !self.playback_settings_open
+            })
+        });
+        let preview_shortcut = ctx.input_mut(|input| {
+            let action =
+                quick_preview::shortcut(&input.events, preview_was_open, preview_entry.is_some());
+            if preview_was_open || preview_entry.is_some() {
+                input
+                    .events
+                    .retain(|event| !quick_preview::plain_space(event));
+            }
+            action
+        });
+        match preview_shortcut {
+            quick_preview::Shortcut::Open => {
+                if let Some(entry) = preview_entry {
+                    let thumbnail = match self.thumbs.get(&entry.path) {
+                        Some(Thumb::Ready(texture)) => Some(texture.clone()),
+                        _ => None,
+                    };
+                    self.quick_preview.open(entry.path.clone(), thumbnail);
+                    if let Some(previous) = &self.thumb_scroll {
+                        // Keep the rendered offset and stop any in-flight scroll animation or momentum.
+                        let mut scroll = egui::scroll_area::State::default();
+                        scroll.offset = previous.inner;
+                        scroll.store(ctx, previous.id);
+                    }
+                }
+            }
+            quick_preview::Shortcut::Close => self.quick_preview.close(),
+            quick_preview::Shortcut::None => {}
+        }
+        self.quick_preview.poll(ctx);
+        let preview_open = self.quick_preview.is_open();
+        let preview_blocks_input = preview_was_open || preview_open;
+        self.quick_preview.discard_scroll(ctx, preview_blocks_input);
+        if preview_open != preview_was_open {
+            ctx.request_repaint();
+        }
         let can_jump_to_page =
             self.book_len() > 0 && self.video_player.is_none() && self.loading.is_none();
         if !can_jump_to_page {
@@ -6900,21 +6978,22 @@ impl eframe::App for App {
         {
             self.open_page_jump();
         }
-        let page_jump_open = self.page_jump.is_some();
-        if page_jump_open {
+        let jump_open = self.page_jump.is_some();
+        let overlay_blocks_input = jump_open || preview_blocks_input;
+        if jump_open {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = egui::Vec2::ZERO;
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             });
         }
         let key = |k: egui::Key| {
-            !page_jump_open
+            !overlay_blocks_input
                 && (!typing_in_text || shortcut_allowed_while_typing(k))
                 && ctx.input(|i| i.key_pressed(k))
         };
         // 單純的方向鍵（沒有按 Ctrl / Cmd）：Ctrl+← / → 是「切換上一個 / 下一個」，不能同時翻頁或快退
         let plain_key = |k: egui::Key| {
-            !page_jump_open
+            !overlay_blocks_input
                 && (!typing_in_text || shortcut_allowed_while_typing(k))
                 && ctx.input(|i| i.key_pressed(k) && !(i.modifiers.ctrl || i.modifiers.command))
         };
@@ -6922,32 +7001,33 @@ impl eframe::App for App {
         // macOS 上也接受 Cmd（Ctrl+←/→ 預設會被系統拿去切換桌面空間）。
         // 只在按下的瞬間觸發，按住不放（自動重複）不會連續跳過好幾個。
         // 正在打字時，Ctrl+←/→ 是游標移動，不要拿來切換。
-        let ctrl_nav: Option<u8> = if page_jump_open || typing_in_text || self.loading.is_some() {
-            None
-        } else {
-            ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key {
-                        key: k,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if modifiers.ctrl || modifiers.command => match k {
-                        egui::Key::ArrowLeft => Some(0),
-                        egui::Key::ArrowRight => Some(3),
+        let ctrl_nav: Option<u8> =
+            if overlay_blocks_input || typing_in_text || self.loading.is_some() {
+                None
+            } else {
+                ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key {
+                            key: k,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if modifiers.ctrl || modifiers.command => match k {
+                            egui::Key::ArrowLeft => Some(0),
+                            egui::Key::ArrowRight => Some(3),
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
+                    })
                 })
-            })
-        };
-        let mut want_open_file =
-            !page_jump_open && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+            };
+        let mut want_open_file = !overlay_blocks_input
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
         let mut want_open_dir = false;
         let mut toggle_fullscreen = key(egui::Key::F11)
             // macOS 慣例的 Ctrl+Cmd+F；Mac 鍵盤的 F11 預設是媒體鍵或系統的「顯示桌面」
-            || (!page_jump_open
+            || (!overlay_blocks_input
                 && ctx.input(|i| {
                     i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(egui::Key::F)
                 }));
@@ -6955,7 +7035,7 @@ impl eframe::App for App {
         let mut finish_action = None;
         let file_info_before = self.state.shows_file_info();
         let mut show_file_info = file_info_before;
-        if !page_jump_open
+        if !overlay_blocks_input
             && !typing_in_text
             && ctx.input(|i| i.events.iter().any(file_info::shortcut))
         {
@@ -6964,7 +7044,9 @@ impl eframe::App for App {
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
 
-        if key(egui::Key::Escape) {
+        if key(egui::Key::Escape)
+            && (!browsing || ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape)))
+        {
             if self.fullscreen {
                 toggle_fullscreen = true;
             } else if self.book.is_some() || self.video_player.is_some() || self.loading.is_some() {
@@ -7352,7 +7434,7 @@ impl eframe::App for App {
         if !self.fullscreen {
             // ── 選單列 ──
             egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-                if page_jump_open {
+                if overlay_blocks_input {
                     ui.disable();
                 }
                 egui::menu::bar(ui, |ui| {
@@ -7715,7 +7797,7 @@ impl eframe::App for App {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        if page_jump_open {
+                        if overlay_blocks_input {
                             ui.disable();
                         }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -7725,7 +7807,7 @@ impl eframe::App for App {
 
             // ── 狀態列 / 翻頁按鈕 / 頁碼滑桿 ──
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-                if page_jump_open {
+                if overlay_blocks_input {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -7868,7 +7950,7 @@ impl eframe::App for App {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
-                        if page_jump_open {
+                        if overlay_blocks_input {
                             ui.disable();
                         }
                         ui.label(tr(self.state.language, "每張圖片切換間隔（秒）"));
@@ -7914,12 +7996,12 @@ impl eframe::App for App {
             if self.show_sidebar {
                 let mut save_tree_height = false;
                 egui::SidePanel::left("browser")
-                    .resizable(true)
+                    .resizable(!preview_open)
                     .default_width(300.0)
                     .min_width(180.0)
                     .max_width(640.0)
                     .show(ctx, |ui| {
-                        if page_jump_open {
+                        if overlay_blocks_input {
                             ui.disable();
                         }
                         if self.state.continuous_reading {
@@ -8080,11 +8162,13 @@ impl eframe::App for App {
                 egui::Frame::none().fill(egui::Color32::from_gray(if browsing { 12 } else { 24 })),
             )
             .show(ctx, |ui| {
-                if page_jump_open {
+                if overlay_blocks_input {
                     ui.disable();
                 }
                 if browsing {
-                    self.thumbs_ui(ui, &mut actions);
+                    if !preview_open {
+                        self.thumbs_ui(ui, &mut actions, preview_was_open);
+                    }
                     return;
                 }
 
@@ -8170,7 +8254,8 @@ impl eframe::App for App {
                     return;
                 }
 
-                let wheel_zoom = ctx.input(|input| reader_zoom_wheel(input, panel, page_jump_open));
+                let wheel_zoom =
+                    ctx.input(|input| reader_zoom_wheel(input, panel, overlay_blocks_input));
                 let spread_enabled = self.spread;
                 let cover_blank =
                     spread_enabled && self.cover_alone && self.page == 0 && frames.len() == 1;
@@ -8247,7 +8332,8 @@ impl eframe::App for App {
                             i.pointer.button_clicked(egui::PointerButton::Secondary),
                         )
                     });
-                    if !page_jump_open && pos.is_some_and(|p| panel.contains(p) && rect.contains(p))
+                    if !overlay_blocks_input
+                        && pos.is_some_and(|p| panel.contains(p) && rect.contains(p))
                     {
                         nav = mouse_page_nav(left, right, self.state.mouse_left_button_next);
                         if middle {
@@ -8349,6 +8435,7 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        self.quick_preview.show(ctx, lang);
 
         if (!continuous && pending) || ctx.input(|i| i.viewport().minimized == Some(true)) {
             // The previous view may be drawn while the new pages are still loading.
@@ -8501,7 +8588,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        if !page_jump_open
+        if !overlay_blocks_input
             && self.page_jump.is_none()
             && matches!(self.playback, Playback::Forward | Playback::Reverse)
         {
