@@ -4454,7 +4454,7 @@ struct App {
     state: State,
     saved_page: usize,
     last_title: String,
-    last_scroll_page: usize,
+    paged_scroll_position: Option<(usize, Rotation)>,
     loading: Option<Loading>,
     pdf_cache: Arc<PdfParseCache>,
     pdf_loader: PdfLoader,
@@ -4473,6 +4473,7 @@ struct App {
     selected_thumb: Option<usize>,
     quick_preview: quick_preview::QuickPreview,
     thumb_scroll: Option<egui::scroll_area::ScrollAreaOutput<egui::Vec2>>,
+    restore_thumb_on_return: bool,
     search_query: String,
     /// 壓縮檔內搜尋結果的快取：(搜尋字串, 書的代號, 符合的頁碼)
     archive_filter: Option<(String, u64, Vec<usize>)>,
@@ -4670,7 +4671,7 @@ impl App {
             state,
             saved_page: usize::MAX,
             last_title: String::new(),
-            last_scroll_page: usize::MAX,
+            paged_scroll_position: None,
             loading: None,
             pdf_cache,
             pdf_loader,
@@ -4688,6 +4689,7 @@ impl App {
             selected_thumb: None,
             quick_preview: quick_preview::QuickPreview::default(),
             thumb_scroll: None,
+            restore_thumb_on_return: false,
             search_query: String::new(),
             archive_filter: None,
             about_stats: None,
@@ -4932,6 +4934,8 @@ impl App {
         self.thumbs.clear();
         self.validated_read.clear();
         self.selected_thumb = None;
+        self.thumb_scroll = None;
+        self.restore_thumb_on_return = false;
         self.entries = scan_dir(&dir);
         sort_entries(&mut self.entries, self.sort);
         self.state.last_dir = Some(dir.to_string_lossy().to_string());
@@ -4959,10 +4963,16 @@ impl App {
         self.video_seek_repeat = None;
         // 回到縮圖時，讓剛剛看的那個檔案維持選取
         let cur_name = match (&self.book, &self.book_path) {
-            (Some(Book::Folder { files }), _) => files
-                .get(self.page)
-                .and_then(|f| f.file_name())
-                .map(|n| n.to_string_lossy().to_string()),
+            (Some(Book::Folder { files }), _) => {
+                let selected = self.selected_thumb.and_then(|i| self.entries.get(i));
+                let current = selected
+                    .filter(|entry| self.current_pages().iter().any(|&i| files[i] == entry.path))
+                    .map(|entry| &entry.path)
+                    .or_else(|| files.get(self.page));
+                current
+                    .and_then(|f| f.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+            }
             (Some(_), Some(p)) | (None, Some(p)) => {
                 p.file_name().map(|n| n.to_string_lossy().to_string())
             }
@@ -4971,6 +4981,7 @@ impl App {
         if let Some(name) = cur_name {
             if let Some(i) = self.entries.iter().position(|e| e.name == name) {
                 self.selected_thumb = Some(i);
+                self.restore_thumb_on_return = true;
             }
         }
         self.book = None;
@@ -5273,6 +5284,7 @@ impl App {
         };
         self.reset_pages();
         self.rotation = Rotation::default();
+        self.paged_scroll_position = None;
         self.last_view.clear();
         self.reading_round = ReadingRound::new(source, len);
         if self.pending_finish.as_ref().is_some_and(|pending| {
@@ -5322,6 +5334,13 @@ impl App {
         });
         self.list_seen = usize::MAX;
         self.set_browse_dir(dir);
+        if start.is_some() {
+            if let Some(Book::Folder { files }) = &self.book {
+                if let Some(path) = files.get(page) {
+                    self.selected_thumb = self.entries.iter().position(|entry| entry.path == *path);
+                }
+            }
+        }
     }
 
     fn poll_loading(&mut self, ctx: &egui::Context) {
@@ -5591,27 +5610,21 @@ impl App {
 
     /// 目前畫面上顯示哪幾頁（依閱讀順序，先看的在前）。
     /// 資料夾模式以影片作為分界，每段連續圖片各自從第一張開始兩張配對。
-    fn visible_pages(&mut self, _ctx: &egui::Context) -> Vec<usize> {
+    fn current_pages(&self) -> Vec<usize> {
         let len = self.book_len();
         if len == 0 {
             return vec![];
         }
         let requested = self.page.min(len - 1);
-        if self.state.continuous_reading {
-            return vec![requested];
-        }
-        if !self.spread {
-            self.page = requested;
-            self.request_page(requested);
+        if self.state.continuous_reading || !self.spread {
             return vec![requested];
         }
 
         // 普通資料夾：影片會切斷圖片配對；壓縮檔與 PDF 繼續使用一般連續配對。
         if let Some(Book::Folder { files }) = &self.book {
-            let files = files.clone();
-            let selected = files[requested].clone();
-            let media = self.folder_media.clone();
-            if let Some(media_pos) = media.iter().position(|entry| entry.path == selected) {
+            let selected = &files[requested];
+            let media = &self.folder_media;
+            if let Some(media_pos) = media.iter().position(|entry| &entry.path == selected) {
                 let mut run_start = media_pos;
                 while run_start > 0 && media[run_start - 1].kind == EntryKind::Image {
                     run_start -= 1;
@@ -5644,19 +5657,23 @@ impl App {
                     }
                 }
                 if !pages.is_empty() {
-                    self.page = pages[0];
-                    for &i in &pages {
-                        self.request_page(i);
-                    }
                     return pages;
                 }
             }
         }
 
-        let pages = reader_layout::group_pages(requested, len, true, self.cover_alone);
-        self.page = pages.first().copied().unwrap_or(requested);
-        for &i in &pages {
-            self.request_page(i);
+        reader_layout::group_pages(requested, len, true, self.cover_alone)
+    }
+
+    fn visible_pages(&mut self, _ctx: &egui::Context) -> Vec<usize> {
+        let pages = self.current_pages();
+        if !self.state.continuous_reading {
+            if let Some(&first) = pages.first() {
+                self.page = first;
+                for &page in &pages {
+                    self.request_page(page);
+                }
+            }
         }
         pages
     }
@@ -6151,7 +6168,40 @@ impl App {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         let previous_style = apply_page_scrollbar_style(ui);
-        let mut area = egui::ScrollArea::vertical();
+        let mut area = egui::ScrollArea::vertical().id_salt(THUMB_GRID_SCROLL);
+        if std::mem::take(&mut self.restore_thumb_on_return) {
+            if let Some(selected) = self.selected_thumb.filter(|&index| index < n) {
+                let height = ui.available_height();
+                let full_cols = ((outer_width / cell_w).floor() as usize).max(1);
+                let needs_bar = n.div_ceil(full_cols) as f32 * cell_h > height;
+                let grid_width = if compact && needs_bar {
+                    outer_width - ui.spacing().scroll.allocated_width()
+                } else {
+                    outer_width
+                };
+                let cols = ((grid_width / cell_w).floor() as usize).max(1);
+                let top = (selected / cols) as f32 * cell_h;
+                let previous = self
+                    .thumb_scroll
+                    .as_ref()
+                    .map_or(0.0, |scroll| scroll.inner.y);
+                let offset = restore_thumbnail_offset(
+                    previous,
+                    height,
+                    top..top + cell_h,
+                    n.div_ceil(cols) as f32 * cell_h,
+                );
+                // On the first frame back, use the saved position (or reveal the current page).
+                let id = ui.make_persistent_id(egui::Id::new(THUMB_GRID_SCROLL));
+                egui::scroll_area::State::default().store(ui.ctx(), id);
+                area = area.vertical_scroll_offset(offset);
+                if needs_bar {
+                    area = area.scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    );
+                }
+            }
+        }
         if restoring_preview
             && self
                 .thumb_scroll
@@ -6199,7 +6249,6 @@ impl App {
                 let last = ((viewport.max.y / cell_h).ceil().max(0.0) as usize).min(rows);
                 self.schedule_thumbnails((first * cols).min(n)..(last * cols).min(n));
                 let painter = ui.painter().clone();
-                let mut expanded_label: Option<(usize, egui::Rect, String, EntryKind)> = None;
 
                 for row in first..last {
                     for col in 0..cols {
@@ -6319,20 +6368,18 @@ impl App {
                             egui::pos2(cell.left() + 5.0, area.bottom() + label_gap),
                             egui::pos2(cell.right() - 5.0, cell.bottom() - 3.0),
                         );
-                        let label = display_name(&self.entries[idx].name);
-                        let kind = self.entries[idx].kind;
-                        if selected && !compact {
-                            expanded_label = Some((idx, label_rect, label, kind));
-                        } else {
-                            let max_rows = if compact { 1 } else { 3 };
-                            Self::paint_thumbnail_label(
-                                &painter, label_rect, &label, kind, max_rows,
-                            );
-                        }
+                        let max_rows = if compact { 1 } else { 3 };
+                        let entry = &self.entries[idx];
+                        Self::paint_thumbnail_label(
+                            &painter.with_clip_rect(cell),
+                            label_rect,
+                            &display_name(&entry.name),
+                            entry.kind,
+                            max_rows,
+                        );
 
                         let clicked = resp.clicked();
                         let dbl = resp.double_clicked();
-                        let entry = &self.entries[idx];
                         let _ = resp.on_hover_ui(|ui| {
                             ui.label(format_entry_info(entry));
                         });
@@ -6347,31 +6394,6 @@ impl App {
                         }
                     }
                 }
-
-                // 所有卡片完成繪製後再畫展開名稱，確保它能覆蓋相鄰縮圖。
-                if let Some((idx, label_rect, label, kind)) = expanded_label {
-                    let full = Self::thumbnail_name_galley(&painter, &label, cell_w, usize::MAX);
-                    let overlay_rect = egui::Rect::from_min_size(
-                        label_rect.min - egui::vec2(5.0, 4.0),
-                        egui::vec2(cell_w, full.size().y + 12.0),
-                    );
-                    painter.rect_filled(overlay_rect, 4.0, egui::Color32::from_rgb(80, 80, 220));
-                    Self::paint_thumbnail_label(
-                        &painter,
-                        overlay_rect.shrink2(egui::vec2(5.0, 6.0)),
-                        &label,
-                        kind,
-                        usize::MAX,
-                    );
-                    let response = ui.interact(
-                        overlay_rect,
-                        ui.id().with(("expanded-thumb-name", idx)),
-                        egui::Sense::click(),
-                    );
-                    if response.clicked() {
-                        self.selected_thumb = None;
-                    }
-                }
                 viewport.min.to_vec2()
             });
         self.thumb_scroll = Some(scroll);
@@ -6380,28 +6402,6 @@ impl App {
 
     // ── 左側：檔案清單 ──
 
-    fn thumbnail_name_galley(
-        painter: &egui::Painter,
-        name: &str,
-        cell_width: f32,
-        max_rows: usize,
-    ) -> std::sync::Arc<egui::Galley> {
-        let font_id = egui::FontId::proportional(13.0);
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            name,
-            0.0,
-            egui::TextFormat::simple(font_id, egui::Color32::WHITE),
-        );
-        job.halign = egui::Align::Center;
-        // 與標題框左右各留 5 px，再為第一行的圖示預留空間。
-        job.wrap.max_width = (cell_width - 56.0).max(20.0);
-        job.wrap.max_rows = max_rows;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('…');
-        painter.layout_job(job)
-    }
-
     fn paint_thumbnail_label(
         painter: &egui::Painter,
         rect: egui::Rect,
@@ -6409,8 +6409,13 @@ impl App {
         kind: EntryKind,
         max_rows: usize,
     ) {
+        if !rect.is_positive() {
+            return;
+        }
         let icon_w = 20.0;
         let gap = 3.0;
+        let show_icon = rect.width() >= icon_w + gap * 2.0 + 20.0;
+        let icon_space = if show_icon { icon_w + gap * 2.0 } else { 0.0 };
         let font_id = egui::FontId::proportional(13.0);
         let mut job = egui::text::LayoutJob::default();
         job.append(
@@ -6420,25 +6425,25 @@ impl App {
         );
         job.halign = egui::Align::Center;
         // 固定文字區寬度，避免長檔名或圖示伸出卡片。文字從標題框頂端開始。
-        job.wrap.max_width = (rect.width() - icon_w - gap * 2.0).max(20.0);
+        job.wrap.max_width = rect.width() - icon_space;
         job.wrap.max_rows = max_rows;
         job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         let galley = painter.layout_job(job);
         // Galley 以中心 X 對齊卡片，並向右移半個圖示寬度；這樣圖示可放在
         // 第一行文字之前，同時整個「圖示 + 首行」仍留在卡片內。
-        let text_origin = egui::pos2(rect.center().x + (icon_w + gap) * 0.5, rect.top());
-        let first_row = galley.rows.first();
-        let first_row_left = first_row.map_or(0.0, |row| row.rect.left());
-        let first_row_center_y = first_row.map_or(9.0, |row| row.rect.center().y);
-        let icon_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                text_origin.x + first_row_left - gap - icon_w,
-                rect.top() + first_row_center_y - 9.0,
-            ),
-            egui::vec2(icon_w, 18.0),
-        );
-        Self::paint_file_type_icon(painter, icon_rect, kind);
+        let mut text_origin = egui::pos2(rect.center().x, rect.top());
+        if let Some(first_row) = galley.rows.first().filter(|_| show_icon) {
+            text_origin.x += (icon_w + gap) * 0.5;
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    text_origin.x + first_row.rect.left() - gap - icon_w,
+                    rect.top() + first_row.rect.center().y - 9.0,
+                ),
+                egui::vec2(icon_w, 18.0),
+            );
+            Self::paint_file_type_icon(painter, icon_rect, kind);
+        }
         painter.galley(text_origin, galley, egui::Color32::WHITE);
     }
 
@@ -6802,6 +6807,119 @@ struct PaintPage {
     size: egui::Vec2,
 }
 
+const THUMB_GRID_SCROLL: &str = "thumbnail-grid";
+const PAGED_READER_SCROLL: &str = "paged-reader";
+
+fn restore_thumbnail_offset(
+    previous: f32,
+    height: f32,
+    target: std::ops::Range<f32>,
+    grid_height: f32,
+) -> f32 {
+    let maximum = (grid_height - height).max(0.0);
+    let previous = previous.clamp(0.0, maximum);
+    if target.end <= previous {
+        target.start
+    } else if target.start >= previous + height {
+        target.start.min(target.end - height).clamp(0.0, maximum)
+    } else {
+        previous
+    }
+}
+
+#[cfg(test)]
+mod reader_continuity_tests {
+    use super::*;
+
+    #[test]
+    fn returning_reuses_the_grid_offset_or_reveals_the_selected_row() {
+        assert_eq!(
+            restore_thumbnail_offset(400.0, 250.0, 360.0..500.0, 1800.0),
+            400.0
+        );
+        assert_eq!(
+            restore_thumbnail_offset(400.0, 250.0, 810.0..950.0, 1800.0),
+            700.0
+        );
+        assert_eq!(
+            restore_thumbnail_offset(400.0, 250.0, 130.0..270.0, 1800.0),
+            130.0
+        );
+        assert_eq!(
+            restore_thumbnail_offset(900.0, 300.0, 550.0..690.0, 690.0),
+            390.0
+        );
+    }
+
+    #[test]
+    fn grid_and_paged_reader_keep_separate_scroll_positions() {
+        let ctx = egui::Context::default();
+        for (salt, force_offset, expected) in [
+            (THUMB_GRID_SCROLL, Some(380.0), 380.0),
+            (PAGED_READER_SCROLL, Some(70.0), 70.0),
+            (THUMB_GRID_SCROLL, None, 380.0),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut area = egui::ScrollArea::vertical().id_salt(salt);
+                        if let Some(offset) = force_offset {
+                            area = area.vertical_scroll_offset(offset);
+                        }
+                        let draw = area.show_viewport(ui, |ui, viewport| {
+                            ui.allocate_space(egui::vec2(100.0, 1200.0));
+                            viewport.min.y
+                        });
+                        assert_eq!(draw.inner, expected);
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn paired_cover_leaves_its_empty_slot_to_the_reader_background() {
+        for first_page_right in [false, true] {
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let texture = egui::TextureId::User(12);
+                    let mut presented = Vec::new();
+                    paint_pages(
+                        ui.painter(),
+                        ui.available_rect_before_wrap(),
+                        &[PaintPage {
+                            index: 0,
+                            texture,
+                            original: texture,
+                            size: egui::vec2(200.0, 300.0),
+                        }],
+                        PagePaintOptions {
+                            scale: 1.0,
+                            cover_blank: true,
+                            first_page_right,
+                            magnifier: false,
+                            pointer: None,
+                            rotation: Rotation::default(),
+                        },
+                        &mut presented,
+                    );
+                    assert_eq!(presented, vec![0]);
+                });
+            });
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.fill == egui::Color32::WHITE)));
+        }
+    }
+}
+
 fn paint_pages(
     painter: &egui::Painter,
     area: egui::Rect,
@@ -6827,15 +6945,8 @@ fn paint_pages(
     let mut x = area.center().x - total_w / 2.0;
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
+    // The unused half of the spread shows the same background as the rest of the reader.
     if cover_blank && first_page_right {
-        if let Some(page) = pages.first() {
-            let blank_h = page.size.y * s;
-            let blank = egui::Rect::from_min_size(
-                egui::pos2(x, area.center().y - blank_h / 2.0),
-                egui::vec2(blank_w, blank_h),
-            );
-            painter.rect_filled(blank, 0.0, egui::Color32::WHITE);
-        }
         x += blank_w;
     }
 
@@ -6867,17 +6978,6 @@ fn paint_pages(
             }
         }
         x += sz.x;
-    }
-
-    if cover_blank && !first_page_right {
-        if let Some(page) = pages.first() {
-            let blank_h = page.size.y * s;
-            let blank = egui::Rect::from_min_size(
-                egui::pos2(x, area.center().y - blank_h / 2.0),
-                egui::vec2(blank_w, blank_h),
-            );
-            painter.rect_filled(blank, 0.0, egui::Color32::WHITE);
-        }
     }
 }
 
@@ -6913,7 +7013,6 @@ impl eframe::App for App {
         let preferences_before = (self.spread, self.rtl, self.cover_alone, self.fit, self.sort);
         let resampling_before = self.state.resampling;
         let tone_before = self.state.auto_tone;
-        let rotation_before = self.rotation;
         let browsing = self.book.is_none() && self.video_player.is_none() && self.loading.is_none();
         let continuous_before = self.state.continuous_reading && self.book.is_some();
 
@@ -6964,7 +7063,10 @@ impl eframe::App for App {
         self.quick_preview.poll(ctx);
         let preview_open = self.quick_preview.is_open();
         let preview_blocks_input = preview_was_open || preview_open;
-        self.quick_preview.discard_scroll(ctx, preview_blocks_input);
+        self.quick_preview.discard_scroll(
+            ctx,
+            preview_blocks_input || (browsing && self.restore_thumb_on_return),
+        );
         if preview_open != preview_was_open {
             ctx.request_repaint();
         }
@@ -7514,7 +7616,7 @@ impl eframe::App for App {
                                     } else {
                                         *self.continuous_work.lock().unwrap() = None;
                                         self.reset_pages();
-                                        self.last_scroll_page = usize::MAX;
+                                        self.paged_scroll_position = None;
                                     }
                                     self.saved_page = usize::MAX;
                                     self.save_due = Some(Instant::now() + Duration::from_secs(1));
@@ -8130,8 +8232,6 @@ impl eframe::App for App {
         }
 
         // ── 中央顯示區 ──
-        let reset_scroll = self.page != self.last_scroll_page || self.rotation != rotation_before;
-        self.last_scroll_page = self.page;
         let has_book = self.book.is_some();
         let continuous = self.state.continuous_reading && has_book;
         let mut nav: Option<Nav> = None;
@@ -8258,7 +8358,7 @@ impl eframe::App for App {
                     ctx.input(|input| reader_zoom_wheel(input, panel, overlay_blocks_input));
                 let spread_enabled = self.spread;
                 let cover_blank =
-                    spread_enabled && self.cover_alone && self.page == 0 && frames.len() == 1;
+                    spread_enabled && self.cover_alone && matches!(frames.as_slice(), [(0, ..)]);
                 let rotation = self.rotation;
                 let page_sizes = |fit: Fit| {
                     frames.iter().map(move |(_, texture, original_size)| {
@@ -8341,9 +8441,16 @@ impl eframe::App for App {
                         }
                     }
                 } else {
-                    let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
-                    if reset_scroll {
-                        area = area.scroll_offset(egui::Vec2::ZERO);
+                    let area = egui::ScrollArea::both()
+                        .id_salt(PAGED_READER_SCROLL)
+                        .auto_shrink([false, false]);
+                    let shown_position = Some((self.page, rotation));
+                    if !(pending && errors.is_empty())
+                        && self.paged_scroll_position != shown_position
+                    {
+                        let id = ui.make_persistent_id(egui::Id::new(PAGED_READER_SCROLL));
+                        egui::scroll_area::State::default().store(ctx, id);
+                        self.paged_scroll_position = shown_position;
                     }
                     let previous_style = apply_page_scrollbar_style(ui);
                     area.show(ui, |ui| {
