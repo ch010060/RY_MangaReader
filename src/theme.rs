@@ -30,11 +30,11 @@ pub(crate) const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(112, 124, 1
 // Single unified accent palette
 pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(79, 140, 255);
 pub(crate) const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(147, 197, 253);
-pub(crate) const ACCENT_SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(34, 52, 86);
+pub(crate) const ACCENT_SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(56, 102, 184);
 
 #[inline]
 pub(crate) fn accent_soft() -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(79, 140, 255, 42)
+    egui::Color32::from_rgba_unmultiplied(79, 140, 255, 26)
 }
 
 #[inline]
@@ -96,7 +96,8 @@ pub(crate) fn sidebar_frame() -> egui::Frame {
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
 
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = SURFACE_SIDEBAR;
@@ -127,6 +128,8 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
         bg_fill: ACCENT_SELECTION_BG,
         stroke: egui::Stroke::new(1.0_f32, ACCENT_TEXT),
     };
+    visuals.slider_trailing_fill = true;
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let control_rounding = egui::Rounding::same(ROUNDING_CONTROL);
 
@@ -197,7 +200,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
         egui::FontId::new(13.0, egui::FontFamily::Monospace),
     );
 
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 pub(crate) fn apply_page_scrollbar_style(ui: &mut egui::Ui) -> Arc<egui::Style> {
@@ -349,9 +352,15 @@ mod tests {
         let ctx = egui::Context::default();
         apply_theme(&ctx);
         let style = ctx.style();
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
         assert_eq!(style.visuals.panel_fill, SURFACE_SIDEBAR);
         assert_eq!(style.visuals.window_fill, SURFACE_CHROME);
         assert_eq!(style.visuals.selection.bg_fill, ACCENT_SELECTION_BG);
+        assert!(style.visuals.slider_trailing_fill);
+        assert_eq!(
+            style.visuals.interact_cursor,
+            Some(egui::CursorIcon::PointingHand)
+        );
         assert_eq!(style.spacing.scroll.bar_width, SCROLLBAR_WIDTH);
         assert!(
             style.text_styles[&egui::TextStyle::Heading].size
@@ -361,6 +370,21 @@ mod tests {
             style.text_styles[&egui::TextStyle::Body].size
                 > style.text_styles[&egui::TextStyle::Small].size
         );
+    }
+
+    #[test]
+    fn dark_theme_stays_locked_under_light_system_theme() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(ctx.theme(), egui::Theme::Dark);
+            assert!(ctx.style().visuals.dark_mode);
+            assert_eq!(ctx.style().visuals.panel_fill, SURFACE_SIDEBAR);
+        });
     }
 
     #[test]
