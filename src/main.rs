@@ -7483,7 +7483,7 @@ impl eframe::App for App {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
             }
             let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            let seek_ok = !ctrl_down && !typing_in_text;
+            let seek_ok = !overlay_blocks_input && !ctrl_down && !typing_in_text;
             let left_down = seek_ok && ctx.input(|i| i.key_down(egui::Key::ArrowLeft));
             let right_down = seek_ok && ctx.input(|i| i.key_down(egui::Key::ArrowRight));
             let seek_key = if left_down {
@@ -7506,6 +7506,9 @@ impl eframe::App for App {
                         1000
                     });
                     self.video_seek_repeat = Some((seek_key, now + Duration::from_millis(110)));
+                }
+                if let Some((_, due)) = self.video_seek_repeat.filter(|(key, _)| *key == seek_key) {
+                    ctx.request_repaint_after(due.saturating_duration_since(now));
                 }
             } else {
                 self.video_seek_repeat = None;
@@ -8877,7 +8880,12 @@ impl eframe::App for App {
                         video_panicked = true;
                         return;
                     }
-                    ctx.request_repaint_after(Duration::from_millis(30));
+                    if !matches!(
+                        player.player_state.get(),
+                        egui_video::PlayerState::Paused | egui_video::PlayerState::Stopped
+                    ) {
+                        ctx.request_repaint_after(Duration::from_millis(30));
+                    }
                     return;
                 }
 
