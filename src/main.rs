@@ -8727,31 +8727,33 @@ impl eframe::App for App {
                                 SortKey::Size => tr(lang, "依檔案大小"),
                             };
                             let combo_w = (ui.available_width() - 34.0).max(76.0);
-                            egui::ComboBox::from_id_salt("sidebar-sort-key")
+                            let sort_combo = egui::ComboBox::from_id_salt("sidebar-sort-key")
                                 .width(combo_w)
                                 .selected_text(current_sort_label)
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.sort.key,
-                                        SortKey::Name,
-                                        tr(lang, "依檔名"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.sort.key,
-                                        SortKey::Type,
-                                        tr(lang, "依類型"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.sort.key,
-                                        SortKey::Modified,
-                                        tr(lang, "依修改日期"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.sort.key,
-                                        SortKey::Size,
-                                        tr(lang, "依檔案大小"),
-                                    );
+                                    for (key, label) in [
+                                        (SortKey::Name, "依檔名"),
+                                        (SortKey::Type, "依類型"),
+                                        (SortKey::Modified, "依修改日期"),
+                                        (SortKey::Size, "依檔案大小"),
+                                    ] {
+                                        let option = ui.selectable_value(
+                                            &mut self.sort.key,
+                                            key,
+                                            tr(lang, label),
+                                        );
+                                        icons::show_control_keyboard_focus(
+                                            ui,
+                                            &option,
+                                            theme::ROUNDING_CONTROL,
+                                        );
+                                    }
                                 });
+                            icons::show_control_keyboard_focus(
+                                ui,
+                                &sort_combo.response,
+                                theme::ROUNDING_CONTROL,
+                            );
                             let (sort_icon, sort_tip) = if self.sort.asc {
                                 (icons::ControlIcon::SortAsc, tr(lang, "遞增"))
                             } else {
