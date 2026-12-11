@@ -90,6 +90,7 @@ When a file is opened, the right side switches to the reading or video playback 
 | Click the left / right mouse button (paged reading) | Previous page / next page by default. Swap under **View → Mouse page buttons**. |
 | Left-click an image (continuous vertical scroll) | Click within the upper half of the reading area for the previous page, or the lower half for the next page. Right-click has no page-turn action. |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
+| `Space` (thumbnail browsing) | Preview the selected image in the current window. Press `Space` again or `Esc` to return to the same selection and scroll position |
 | `Enter` (thumbnail browsing) | Open the selected file |
 | `Home` / `End` (thumbnail browsing) | Select the first / last item |
 | `Backspace` | While viewing an image, archive, or folder: close it and return to thumbnails. While browsing thumbnails: go to the parent folder and select the folder just left |
