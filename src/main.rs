@@ -2492,6 +2492,21 @@ mod thumbnail_tests {
     }
 
     #[test]
+    fn compact_thumbnail_mode_round_trips_through_settings() {
+        let settings = State::from_text("thumbnail_mode\tcompact\n");
+        assert_eq!(
+            State::from_text(&settings.to_text()).thumbnail_mode,
+            ThumbnailMode::Compact
+        );
+        for legacy in ["dir\t/books\n", "thumbnail_mode\tunknown\n"] {
+            assert_eq!(
+                State::from_text(legacy).thumbnail_mode,
+                ThumbnailMode::Standard
+            );
+        }
+    }
+
+    #[test]
     fn scrolling_drops_old_work_and_keeps_later_files_in_order() {
         let queue = ThumbQueue::new(1);
         queue.schedule(1, 0..4, (0..4).map(job).collect());
@@ -3082,6 +3097,15 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::Japanese, "載入中…") => "読み込み中…",
         (Language::SimplifiedChinese, "縮圖大小") => "缩略图大小",
         (Language::English, "縮圖大小") => "Thumbnail Size",
+        (Language::SimplifiedChinese, "縮圖模式") => "缩略图模式",
+        (Language::English, "縮圖模式") => "Thumbnail Mode",
+        (Language::Japanese, "縮圖模式") => "サムネイル表示",
+        (Language::SimplifiedChinese, "一般模式") => "普通模式",
+        (Language::English, "一般模式") => "Standard",
+        (Language::Japanese, "一般模式") => "標準",
+        (Language::SimplifiedChinese, "緊密模式") => "紧凑模式",
+        (Language::English, "緊密模式") => "Compact",
+        (Language::Japanese, "緊密模式") => "コンパクト",
         (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
         (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
         (Language::Japanese, "縮圖工作執行緒") => "サムネイルの処理スレッド数",
@@ -3622,6 +3646,13 @@ fn localize_message(language: Language, message: &str) -> String {
     message.to_string()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ThumbnailMode {
+    #[default]
+    Standard,
+    Compact,
+}
+
 #[derive(Default)]
 struct State {
     last_dir: Option<String>,
@@ -3639,6 +3670,7 @@ struct State {
     show_file_info: Option<bool>,
     resampling: Resampling,
     auto_tone: AutoTone,
+    thumbnail_mode: ThumbnailMode,
     thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
     tree_expanded: HashSet<String>,
@@ -3780,6 +3812,12 @@ impl State {
                     }
                     "sort_asc" => st.sort_asc = v.parse().ok(),
                     "show_sidebar" => st.show_sidebar = v.parse().ok(),
+                    "thumbnail_mode" => {
+                        st.thumbnail_mode = match v {
+                            "compact" => ThumbnailMode::Compact,
+                            _ => ThumbnailMode::Standard,
+                        };
+                    }
                     "thumbnail_workers" => st.thumbnail_workers = v.parse().ok().filter(|&n| n > 0),
                     "tree_height" => {
                         st.tree_height = v.parse::<f32>().ok().filter(|n| n.is_finite())
@@ -3880,6 +3918,11 @@ impl State {
         if let Some(v) = self.show_sidebar {
             out.push_str(&format!("show_sidebar\t{v}\n"));
         }
+        let thumbnail_mode = match self.thumbnail_mode {
+            ThumbnailMode::Standard => "standard",
+            ThumbnailMode::Compact => "compact",
+        };
+        out.push_str(&format!("thumbnail_mode\t{thumbnail_mode}\n"));
         if let Some(v) = self.thumbnail_workers {
             out.push_str(&format!("thumbnail_workers\t{v}\n"));
         }
@@ -5788,20 +5831,36 @@ impl App {
             return;
         }
 
-        let cell_w = self.thumb_size + 24.0;
+        let compact = self.state.thumbnail_mode == ThumbnailMode::Compact;
         let box_h = self.thumb_size * 0.75;
-        let cell_h = box_h + 76.0;
-        let avail_w = ui.available_width();
-        let cols = ((avail_w / cell_w).floor() as usize).max(1);
-        self.thumb_cols = cols;
+        let (cell_w, cell_h, image_inset, label_gap) = if compact {
+            (box_h * 0.75 + 6.0, box_h + 24.0, egui::vec2(3.0, 3.0), 2.0)
+        } else {
+            (
+                self.thumb_size + 24.0,
+                box_h + 76.0,
+                egui::vec2(8.0, 6.0),
+                4.0,
+            )
+        };
+        let outer_width = ui.available_width();
         let n = self.entries.len();
-        let rows = n.div_ceil(cols);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
         let previous_style = apply_page_scrollbar_style(ui);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
+                // Compact tiles fit within the viewport, including when the scrollbar takes space.
+                let (avail_w, cell_w) = if compact {
+                    let width = ui.available_width();
+                    (width, cell_w.min(width.max(1.0)))
+                } else {
+                    (outer_width, cell_w)
+                };
+                let cols = ((avail_w / cell_w).floor() as usize).max(1);
+                self.thumb_cols = cols;
+                let rows = n.div_ceil(cols);
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(avail_w, rows as f32 * cell_h),
                     egui::Sense::hover(),
@@ -5843,7 +5902,7 @@ impl App {
                         let resp =
                             ui.interact(cell, ui.id().with(("thumb", idx)), egui::Sense::click());
                         let selected = self.selected_thumb == Some(idx);
-                        if selected {
+                        if selected && !compact {
                             painter.rect_filled(
                                 cell.shrink(2.0),
                                 4.0,
@@ -5858,8 +5917,8 @@ impl App {
                         }
 
                         let area = egui::Rect::from_min_size(
-                            cell.min + egui::vec2(8.0, 6.0),
-                            egui::vec2(cell_w - 16.0, box_h),
+                            cell.min + image_inset,
+                            egui::vec2((cell_w - image_inset.x * 2.0).max(1.0), box_h),
                         );
                         let is_folder = self.entries[idx].kind == EntryKind::Folder;
                         let img_area = if is_folder {
@@ -5935,16 +5994,26 @@ impl App {
                                 });
                             }
                         }
+                        if compact && selected {
+                            painter.rect_stroke(
+                                area.expand(1.0),
+                                2.0,
+                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(98, 137, 255)),
+                            );
+                        }
                         let label_rect = egui::Rect::from_min_max(
-                            egui::pos2(cell.left() + 5.0, area.bottom() + 4.0),
+                            egui::pos2(cell.left() + 5.0, area.bottom() + label_gap),
                             egui::pos2(cell.right() - 5.0, cell.bottom() - 3.0),
                         );
                         let label = display_name(&self.entries[idx].name);
                         let kind = self.entries[idx].kind;
-                        if self.selected_thumb == Some(idx) {
+                        if selected && !compact {
                             expanded_label = Some((idx, label_rect, label, kind));
                         } else {
-                            Self::paint_thumbnail_label(&painter, label_rect, &label, kind, false);
+                            let max_rows = if compact { 1 } else { 3 };
+                            Self::paint_thumbnail_label(
+                                &painter, label_rect, &label, kind, max_rows,
+                            );
                         }
 
                         let clicked = resp.clicked();
@@ -5978,7 +6047,7 @@ impl App {
                         overlay_rect.shrink2(egui::vec2(5.0, 6.0)),
                         &label,
                         kind,
-                        true,
+                        usize::MAX,
                     );
                     let response = ui.interact(
                         overlay_rect,
@@ -6022,7 +6091,7 @@ impl App {
         rect: egui::Rect,
         name: &str,
         kind: EntryKind,
-        expanded: bool,
+        max_rows: usize,
     ) {
         let icon_w = 20.0;
         let gap = 3.0;
@@ -6036,7 +6105,7 @@ impl App {
         job.halign = egui::Align::Center;
         // 固定文字區寬度，避免長檔名或圖示伸出卡片。文字從標題框頂端開始。
         job.wrap.max_width = (rect.width() - icon_w - gap * 2.0).max(20.0);
-        job.wrap.max_rows = if expanded { usize::MAX } else { 3 };
+        job.wrap.max_rows = max_rows;
         job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         let galley = painter.layout_job(job);
@@ -7133,6 +7202,25 @@ impl eframe::App for App {
                         ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
                         ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
                         ui.separator();
+                        ui.menu_button(tr(lang, "縮圖模式"), |ui| {
+                            for (mode, label) in [
+                                (ThumbnailMode::Standard, "一般模式"),
+                                (ThumbnailMode::Compact, "緊密模式"),
+                            ] {
+                                let choice = ui.radio_value(
+                                    &mut self.state.thumbnail_mode,
+                                    mode,
+                                    tr(lang, label),
+                                );
+                                if choice.changed() {
+                                    self.scroll_to_selected |= self.selected_thumb.is_some();
+                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                                }
+                                if choice.clicked() {
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
                             let previous = self.state.thumbnail_workers;
                             let capacity = self.thumb_worker_capacity;
