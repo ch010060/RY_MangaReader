@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
+use crate::theme;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use eframe::egui;
 
@@ -116,30 +117,37 @@ impl Overlay<'_> {
         right: bool,
         lang: super::Language,
     ) {
-        let margin = egui::vec2(10.0, 10.0);
-        let padding = egui::vec2(8.0, 5.0);
+        let margin = egui::vec2(12.0, 12.0);
+        let padding = egui::vec2(10.0, 7.0);
+        let line_gap = 2.0;
         let width = (area.width() - 2.0 * (margin.x + padding.x)).min(520.0);
         if width <= 0.0 {
             return;
         }
-        let color = egui::Color32::WHITE;
         let rows: Vec<_> = self
             .lines(lang)
             .into_iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(idx, line)| {
+                let (size, color) = if idx == 0 {
+                    (13.5, theme::TEXT_PRIMARY)
+                } else {
+                    (12.0, theme::TEXT_SECONDARY)
+                };
                 let mut job = egui::text::LayoutJob::simple(
                     line,
-                    egui::FontId::proportional(14.0),
+                    egui::FontId::proportional(size),
                     color,
                     width,
                 );
                 job.wrap.max_rows = 1;
                 job.wrap.break_anywhere = true;
-                painter.layout_job(job)
+                (painter.layout_job(job), color)
             })
             .collect();
-        let content_width = rows.iter().map(|row| row.size().x).fold(0.0, f32::max);
-        let content_height = rows.iter().map(|row| row.size().y).sum::<f32>();
+        let content_width = rows.iter().map(|(row, _)| row.size().x).fold(0.0, f32::max);
+        let gaps = rows.len().saturating_sub(1) as f32 * line_gap;
+        let content_height = rows.iter().map(|(row, _)| row.size().y).sum::<f32>() + gaps;
         let size = egui::vec2(content_width, content_height) + padding * 2.0;
         let x = if right {
             area.right() - margin.x - size.x
@@ -149,16 +157,25 @@ impl Overlay<'_> {
         let origin = egui::pos2(x, area.top() + margin.y);
 
         // A paint-only overlay leaves clicks, scrolling and zoom with the reader.
+        let panel_rect = egui::Rect::from_min_size(origin, size);
         painter.rect_filled(
-            egui::Rect::from_min_size(origin, size),
-            4.0,
-            egui::Color32::from_black_alpha(205),
+            panel_rect,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(14, 16, 20, 218),
+        );
+        painter.rect_stroke(
+            panel_rect,
+            6.0,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+            ),
         );
         let mut pos = origin + padding;
-        for row in rows {
+        for (row, color) in rows {
             let height = row.size().y;
             painter.galley(pos, row, color);
-            pos.y += height;
+            pos.y += height + line_gap;
         }
     }
 }

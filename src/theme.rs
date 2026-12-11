@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use eframe::egui;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 // 4-tier dark surface hierarchy (shared identically on Windows and macOS)
@@ -262,6 +263,83 @@ pub(crate) fn paint_toast(ctx: &egui::Context, message: &str, alpha: f32, fullsc
         });
 }
 
+pub(crate) fn paint_modal_backdrop(ctx: &egui::Context, id: &str) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .movable(false)
+        .default_size(screen.size())
+        .constrain(false)
+        .sense(egui::Sense::click_and_drag())
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(128));
+        });
+}
+
+pub(crate) fn modal_window_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::window(&ctx.style())
+        .fill(SURFACE_CHROME)
+        .stroke(egui::Stroke::new(1.0, BORDER_CONTROL))
+        .rounding(egui::Rounding::same(ROUNDING_WINDOW))
+        .inner_margin(egui::Margin::same(16.0))
+}
+
+pub(crate) fn primary_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
+        .fill(ACCENT)
+        .stroke(egui::Stroke::new(1.0, ACCENT))
+        .rounding(egui::Rounding::same(ROUNDING_CONTROL))
+}
+
+/// Split a directory path into clickable `(label, full_path)` breadcrumb segments.
+/// Works consistently for Windows drive/UNC paths and Unix/macOS paths.
+pub(crate) fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    let mut segments = Vec::new();
+    let mut acc = PathBuf::new();
+    let mut has_prefix = false;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(component.as_os_str());
+                has_prefix = true;
+                let label = prefix.as_os_str().to_string_lossy().into_owned();
+                segments.push((label, acc.clone()));
+            }
+            Component::RootDir => {
+                acc.push(component.as_os_str());
+                if has_prefix {
+                    if let Some((_, last_path)) = segments.last_mut() {
+                        *last_path = acc.clone();
+                    }
+                } else {
+                    segments.push(("/".to_owned(), acc.clone()));
+                }
+            }
+            Component::Normal(part) => {
+                acc.push(part);
+                segments.push((part.to_string_lossy().into_owned(), acc.clone()));
+            }
+            Component::CurDir | Component::ParentDir => {
+                acc.push(component.as_os_str());
+                segments.push((
+                    component.as_os_str().to_string_lossy().into_owned(),
+                    acc.clone(),
+                ));
+            }
+        }
+    }
+
+    if segments.is_empty() && !path.as_os_str().is_empty() {
+        segments.push((path.display().to_string(), path.to_path_buf()));
+    }
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +361,29 @@ mod tests {
             style.text_styles[&egui::TextStyle::Body].size
                 > style.text_styles[&egui::TextStyle::Small].size
         );
+    }
+
+    #[test]
+    fn path_breadcrumbs_splits_unix_paths_progressively() {
+        let crumbs = path_breadcrumbs(Path::new("/Users/alice/Comics/Fantasy"));
+        let labels: Vec<&str> = crumbs.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["/", "Users", "alice", "Comics", "Fantasy"]);
+        assert_eq!(crumbs[0].1, PathBuf::from("/"));
+        assert_eq!(crumbs[2].1, PathBuf::from("/Users/alice"));
+        assert_eq!(crumbs[4].1, PathBuf::from("/Users/alice/Comics/Fantasy"));
+    }
+
+    #[test]
+    fn toast_paints_when_visible_and_skips_when_faded() {
+        let ctx = egui::Context::default();
+        let visible = ctx.run(egui::RawInput::default(), |ctx| {
+            paint_toast(ctx, "已清除縮圖暫存檔", 1.0, false);
+        });
+        assert!(!visible.shapes.is_empty());
+
+        let hidden = ctx.run(egui::RawInput::default(), |ctx| {
+            paint_toast(ctx, "已清除縮圖暫存檔", 0.0, false);
+        });
+        assert!(hidden.shapes.is_empty());
     }
 }

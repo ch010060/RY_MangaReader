@@ -6175,19 +6175,114 @@ impl App {
         actions: &mut Vec<UiAction>,
         restoring_preview: bool,
     ) {
-        let dir_text = self
+        let crumbs = self
+            .browse_dir
+            .as_deref()
+            .map(theme::path_breadcrumbs)
+            .unwrap_or_default();
+        let full_dir_text = self
             .browse_dir
             .as_ref()
             .map(|d| d.display().to_string())
             .unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(dir_text).color(theme::TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::Slider::new(&mut self.thumb_size, 100.0..=240.0).show_value(false));
-                ui.label(tr(self.state.language, "縮圖大小"));
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 4))
+            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let slider_reserve = 190.0;
+                    let crumb_budget = (ui.available_width() - slider_reserve).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(crumb_budget, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let max_visible = if crumb_budget < 260.0 { 2 } else { 4 };
+                            let total = crumbs.len();
+                            let collapsed = total > max_visible;
+                            let tail_start = if collapsed {
+                                total.saturating_sub(max_visible - 1)
+                            } else {
+                                0
+                            };
+
+                            let show_indices: Vec<Option<usize>> = if collapsed {
+                                let mut list = vec![Some(0), None];
+                                for i in tail_start..total {
+                                    list.push(Some(i));
+                                }
+                                list
+                            } else {
+                                (0..total).map(Some).collect()
+                            };
+
+                            for (pos, item) in show_indices.iter().enumerate() {
+                                if pos > 0 {
+                                    ui.label(
+                                        egui::RichText::new("›")
+                                            .small()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                                match *item {
+                                    None => {
+                                        ui.label(
+                                            egui::RichText::new("…")
+                                                .small()
+                                                .color(theme::TEXT_MUTED),
+                                        )
+                                        .on_hover_text(&full_dir_text);
+                                    }
+                                    Some(i) => {
+                                        let (label, target) = &crumbs[i];
+                                        let is_last = i + 1 == total;
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .size(12.5)
+                                                .color(if is_last {
+                                                    theme::TEXT_PRIMARY
+                                                } else {
+                                                    theme::TEXT_SECONDARY
+                                                }),
+                                        )
+                                        .fill(if is_last {
+                                            theme::SURFACE_CONTROL
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        })
+                                        .stroke(egui::Stroke::NONE)
+                                        .rounding(egui::Rounding::same(4.0));
+                                        let resp = ui.add(btn).on_hover_text(&full_dir_text);
+                                        if !is_last && resp.clicked() {
+                                            actions.push(UiAction::Browse(target.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().slider_width = 96.0;
+                        ui.add(
+                            egui::Slider::new(&mut self.thumb_size, 100.0..=240.0)
+                                .show_value(false),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr(self.state.language, "縮圖大小"))
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                });
             });
-        });
-        ui.separator();
+        ui.painter().line_segment(
+            [
+                egui::pos2(ui.min_rect().left(), ui.cursor().top()),
+                egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+            ],
+            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
+        ui.add_space(2.0);
 
         if self.entries.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -7018,6 +7113,7 @@ fn paint_pages(
         x += blank_w;
     }
 
+    let mut prev_rect: Option<egui::Rect> = None;
     for page in pages {
         let sz = page.size * s;
         let y = area.center().y - sz.y / 2.0;
@@ -7026,6 +7122,22 @@ fn paint_pages(
         if rect.intersect(painter.clip_rect()).is_positive() {
             presented.push(page.index);
         }
+        if let Some(left_rect) = prev_rect {
+            // Subtle gutter crease along the seam of an actual two-page spread.
+            let seam_x = rect.left();
+            let seam_top = left_rect.top().max(rect.top());
+            let seam_bottom = left_rect.bottom().min(rect.bottom());
+            if seam_bottom > seam_top {
+                for (half_w, alpha) in [(6.0_f32, 16_u8), (3.0, 28), (1.0, 46)] {
+                    let strip = egui::Rect::from_min_max(
+                        egui::pos2(seam_x - half_w, seam_top),
+                        egui::pos2(seam_x + half_w, seam_bottom),
+                    );
+                    painter.rect_filled(strip, 0.0, egui::Color32::from_black_alpha(alpha));
+                }
+            }
+        }
+        prev_rect = Some(rect);
         if magnifier {
             if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
                 let lens_size = egui::vec2(190.0, 150.0);
@@ -7217,7 +7329,12 @@ impl eframe::App for App {
         if key(egui::Key::Escape)
             && (!browsing || ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape)))
         {
-            if self.fullscreen {
+            if self.playback_settings_open {
+                self.playback_settings_open = false;
+                self.playback_error = None;
+            } else if self.about_open {
+                self.about_open = false;
+            } else if self.fullscreen {
                 toggle_fullscreen = true;
             } else if self.book.is_some() || self.video_player.is_some() || self.loading.is_some() {
                 close_requested = true;
@@ -7962,17 +8079,35 @@ impl eframe::App for App {
                     format_cache_size(bytes),
                     self.thumbnail_disk_cache.directory.display().to_string(),
                 );
+                if !overlay_blocks_input {
+                    theme::paint_modal_backdrop(ctx, "about-backdrop");
+                }
+                let mut still_open = self.about_open;
+                let mut close_clicked = false;
                 egui::Window::new(title)
-                    .open(&mut self.about_open)
+                    .id(egui::Id::new("about-dialog"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .open(&mut still_open)
                     .collapsible(false)
                     .resizable(false)
+                    .movable(false)
+                    .frame(theme::modal_window_frame(ctx))
+                    .fade_in(false)
                     .show(ctx, |ui| {
                         if overlay_blocks_input {
                             ui.disable();
                         }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         ui.label(body);
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme::primary_button(tr(lang, "關閉"))).clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
+                self.about_open = still_open && !close_clicked;
             }
 
             // ── 狀態列 / 翻頁按鈕 / 頁碼滑桿 ──
@@ -8315,26 +8450,57 @@ impl eframe::App for App {
                 });
 
             if self.playback_settings_open {
+                if !overlay_blocks_input
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.playback_settings_open = false;
+                    self.playback_error = None;
+                }
+            }
+            if self.playback_settings_open {
+                if !overlay_blocks_input {
+                    theme::paint_modal_backdrop(ctx, "playback-settings-backdrop");
+                }
                 egui::Window::new(tr(self.state.language, "自動播放設定"))
+                    .id(egui::Id::new("playback-settings-dialog"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
+                    .movable(false)
+                    .default_size(egui::vec2(340.0, 0.0))
+                    .frame(theme::modal_window_frame(ctx))
+                    .fade_in(false)
                     .show(ctx, |ui| {
                         if overlay_blocks_input {
                             ui.disable();
                         }
-                        ui.label(tr(self.state.language, "每張圖片切換間隔（秒）"));
+                        ui.label(
+                            egui::RichText::new(tr(
+                                self.state.language,
+                                "每張圖片切換間隔（秒）",
+                            ))
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.playback_interval_text)
-                                .id(egui::Id::new(INTERVAL_BOX_ID)),
+                                .id(egui::Id::new(INTERVAL_BOX_ID))
+                                .desired_width(ui.available_width()),
                         );
                         if let Some(error) = &self.playback_error {
+                            ui.add_space(4.0);
                             ui.colored_label(
                                 theme::ERROR_FG,
                                 localize_message(self.state.language, error),
                             );
                         }
-                        ui.horizontal(|ui| {
-                            if ui.button(tr(self.state.language, "套用")).clicked() {
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::primary_button(tr(self.state.language, "套用")))
+                                .clicked()
+                            {
                                 match self.playback_interval_text.trim().parse::<f64>() {
                                     Ok(v) if v.is_finite() && (0.05..=3600.0).contains(&v) => {
                                         self.playback_interval = Duration::from_secs_f64(v);

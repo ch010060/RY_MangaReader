@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use crate::{tr, Language};
+use crate::{theme, tr, Language};
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
 
@@ -50,20 +50,7 @@ impl PageJump {
             pressed
         }) && !self.focus_on_open;
 
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("page-jump-backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .movable(false)
-            .default_size(screen.size())
-            .constrain(false)
-            .sense(egui::Sense::click_and_drag())
-            .fade_in(false)
-            .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(110));
-            });
+        theme::paint_modal_backdrop(ctx, "page-jump-backdrop");
 
         egui::Window::new(tr(lang, "跳到頁面"))
             .id(egui::Id::new("page-jump"))
@@ -73,7 +60,7 @@ impl PageJump {
             .resizable(false)
             .movable(false)
             .default_size(egui::vec2(360.0, 0.0))
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::same(12.0)))
+            .frame(theme::modal_window_frame(ctx))
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -95,13 +82,21 @@ impl PageJump {
                             .desired_width(ui.available_width()),
                     );
                 });
-                ui.label(format!("1–{total}"));
+                ui.label(
+                    egui::RichText::new(format!("1–{total}"))
+                        .small()
+                        .color(theme::TEXT_SECONDARY),
+                );
                 let target = parse_page(&self.text, total);
                 match &target {
                     Some(page) if page.clamped => {
                         ui.label(
-                            tr(lang, "將跳到最後一頁（第 {page} 頁）")
-                                .replace("{page}", &total.to_string()),
+                            egui::RichText::new(
+                                tr(lang, "將跳到最後一頁（第 {page} 頁）")
+                                    .replace("{page}", &total.to_string()),
+                            )
+                            .small()
+                            .color(theme::FOLDER_ACCENT),
                         );
                     }
                     None => {
@@ -109,16 +104,13 @@ impl PageJump {
                     }
                     _ => {}
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        let jump = ui.add_enabled(
-                            target.is_some(),
-                            egui::Button::new(tr(lang, "跳轉"))
-                                .fill(ui.visuals().selection.bg_fill),
-                        );
+                        let jump = ui
+                            .add_enabled(target.is_some(), theme::primary_button(tr(lang, "跳轉")));
                         let cancel = ui.button(tr(lang, "取消"));
                         if cancel.clicked() || (enter && cancel.has_focus()) {
                             Outcome::Cancel
