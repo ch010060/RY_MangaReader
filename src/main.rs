@@ -25,6 +25,7 @@ mod continuous_toc;
 mod file_info;
 mod image_display;
 mod jpeg_xl;
+mod page_jump;
 mod reader_layout;
 mod work_completion;
 
@@ -3187,6 +3188,30 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "直向連續捲動") => "纵向连续滚动",
         (Language::English, "直向連續捲動") => "Continuous Vertical Scroll",
         (Language::Japanese, "直向連續捲動") => "縦スクロール",
+        (Language::SimplifiedChinese, "跳到頁面…") => "跳到页面…",
+        (Language::English, "跳到頁面…") => "Go to Page…",
+        (Language::Japanese, "跳到頁面…") => "ページへ移動…",
+        (Language::SimplifiedChinese, "跳到頁面") => "跳到页面",
+        (Language::English, "跳到頁面") => "Go to Page",
+        (Language::Japanese, "跳到頁面") => "ページへ移動",
+        (Language::SimplifiedChinese, "頁碼") => "页码",
+        (Language::English, "頁碼") => "Page",
+        (Language::Japanese, "頁碼") => "ページ番号",
+        (Language::SimplifiedChinese, "跳轉") => "跳转",
+        (Language::English, "跳轉") => "Go",
+        (Language::Japanese, "跳轉") => "移動",
+        (Language::SimplifiedChinese, "請輸入正整數") => "请输入正整数",
+        (Language::English, "請輸入正整數") => "Enter a positive whole number.",
+        (Language::Japanese, "請輸入正整數") => "正の整数を入力してください。",
+        (Language::SimplifiedChinese, "將跳到最後一頁（第 {page} 頁）") => {
+            "将跳到最后一页（第 {page} 页）"
+        }
+        (Language::English, "將跳到最後一頁（第 {page} 頁）") => {
+            "Will go to the last page (page {page})."
+        }
+        (Language::Japanese, "將跳到最後一頁（第 {page} 頁）") => {
+            "最後のページ（{page} ページ）へ移動します。"
+        }
         (Language::SimplifiedChinese, "左鍵點畫面上半區回上一頁，下半區到下一頁") => {
             "左键点画面上半区回上一页，下半区到下一页"
         }
@@ -4399,6 +4424,7 @@ struct App {
     folder_media: Vec<FileEntry>,
     folder_media_pos: Option<usize>,
     page: usize,
+    page_jump: Option<page_jump::PageJump>,
     continuous: continuous_reader::ContinuousReader,
     cache: HashMap<usize, Slot>,
     resampler: Resampler,
@@ -4478,6 +4504,11 @@ struct App {
 }
 
 impl App {
+    fn open_page_jump(&mut self) {
+        self.page_jump = Some(page_jump::PageJump::new(self.page));
+        self.playback_due = None;
+    }
+
     fn update_animation_clock(&mut self, ready: bool) {
         if self.animation_clock.update(self.page, ready)
             && matches!(self.playback, Playback::Forward | Playback::Reverse)
@@ -4610,6 +4641,7 @@ impl App {
             folder_media: Vec::new(),
             folder_media_pos: None,
             page: 0,
+            page_jump: None,
             continuous: continuous_reader::ContinuousReader::new(ctx.clone()),
             cache: HashMap::new(),
             spread,
@@ -4896,6 +4928,7 @@ impl App {
     }
 
     fn close_book(&mut self) {
+        self.page_jump = None;
         self.reading_round = ReadingRound::default();
         self.pending_finish = None;
         self.stop_playback();
@@ -5033,6 +5066,7 @@ impl App {
     }
 
     fn open_path_inner(&mut self, path: PathBuf) {
+        self.page_jump = None;
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -6851,19 +6885,39 @@ impl eframe::App for App {
         let typing_in_text = ctx.memory(|m| {
             m.has_focus(egui::Id::new(SEARCH_BOX_ID)) || m.has_focus(egui::Id::new(INTERVAL_BOX_ID))
         });
+        let can_jump_to_page =
+            self.book_len() > 0 && self.video_player.is_none() && self.loading.is_none();
+        if !can_jump_to_page {
+            self.page_jump = None;
+        } else if self.page_jump.is_none()
+            && !typing_in_text
+            && ctx.input_mut(|i| i.consume_shortcut(&page_jump::SHORTCUT))
+        {
+            self.open_page_jump();
+        }
+        let page_jump_open = self.page_jump.is_some();
+        if page_jump_open {
+            ctx.input_mut(|i| {
+                i.raw_scroll_delta = egui::Vec2::ZERO;
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            });
+        }
         let key = |k: egui::Key| {
-            (!typing_in_text || shortcut_allowed_while_typing(k)) && ctx.input(|i| i.key_pressed(k))
+            !page_jump_open
+                && (!typing_in_text || shortcut_allowed_while_typing(k))
+                && ctx.input(|i| i.key_pressed(k))
         };
         // 單純的方向鍵（沒有按 Ctrl / Cmd）：Ctrl+← / → 是「切換上一個 / 下一個」，不能同時翻頁或快退
         let plain_key = |k: egui::Key| {
-            (!typing_in_text || shortcut_allowed_while_typing(k))
+            !page_jump_open
+                && (!typing_in_text || shortcut_allowed_while_typing(k))
                 && ctx.input(|i| i.key_pressed(k) && !(i.modifiers.ctrl || i.modifiers.command))
         };
         // Ctrl+←：上一個檔案 / 資料夾 / 影片；Ctrl+→：下一個。
         // macOS 上也接受 Cmd（Ctrl+←/→ 預設會被系統拿去切換桌面空間）。
         // 只在按下的瞬間觸發，按住不放（自動重複）不會連續跳過好幾個。
         // 正在打字時，Ctrl+←/→ 是游標移動，不要拿來切換。
-        let ctrl_nav: Option<u8> = if typing_in_text || self.loading.is_some() {
+        let ctrl_nav: Option<u8> = if page_jump_open || typing_in_text || self.loading.is_some() {
             None
         } else {
             ctx.input(|i| {
@@ -6883,16 +6937,23 @@ impl eframe::App for App {
                 })
             })
         };
-        let mut want_open_file = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+        let mut want_open_file =
+            !page_jump_open && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
         let mut want_open_dir = false;
         let mut toggle_fullscreen = key(egui::Key::F11)
             // macOS 慣例的 Ctrl+Cmd+F；Mac 鍵盤的 F11 預設是媒體鍵或系統的「顯示桌面」
-            || ctx.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(egui::Key::F));
+            || (!page_jump_open
+                && ctx.input(|i| {
+                    i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(egui::Key::F)
+                }));
         let mut close_requested = false;
         let mut finish_action = None;
         let file_info_before = self.state.shows_file_info();
         let mut show_file_info = file_info_before;
-        if !typing_in_text && ctx.input(|i| i.events.iter().any(file_info::shortcut)) {
+        if !page_jump_open
+            && !typing_in_text
+            && ctx.input(|i| i.events.iter().any(file_info::shortcut))
+        {
             show_file_info = !show_file_info;
         }
         let mut want_refresh = key(egui::Key::F5);
@@ -7170,26 +7231,26 @@ impl eframe::App for App {
 
         // ── 狀態列文字 ──
         let len = self.book_len();
-        let mut status_text = if let Some(book) = &self.book {
+        let page_number_text = can_jump_to_page.then(|| {
             let label = vis
                 .iter()
                 .map(|i| (i + 1).to_string())
                 .collect::<Vec<_>>()
                 .join("-");
+            format!("{label} / {len}")
+        });
+        let mut status_text = if let Some(book) = &self.book {
             let name = vis.first().map(|&i| book.name(i)).unwrap_or_default();
             if self.status.is_empty() {
                 if vis.iter().any(|page| {
                     matches!(self.cache.get(page), Some(Slot::Ready(image)) if image.preview_only)
                 }) {
-                    format!("{label} / {len}　{name}　{}", tr(self.state.language, "僅預覽第一張"))
+                    format!("{name}　{}", tr(self.state.language, "僅預覽第一張"))
                 } else {
-                    format!("{label} / {len}　{name}")
+                    name
                 }
             } else {
-                format!(
-                    "{}　（{label} / {len}）",
-                    localize_message(self.state.language, &self.status)
-                )
+                localize_message(self.state.language, &self.status)
             }
         } else if let Some(player) = &self.video_player {
             let playback = format!(
@@ -7286,6 +7347,9 @@ impl eframe::App for App {
         if !self.fullscreen {
             // ── 選單列 ──
             egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+                if page_jump_open {
+                    ui.disable();
+                }
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(tr(lang, "檔案"), |ui| {
                         ui.set_min_width(260.0);
@@ -7341,6 +7405,12 @@ impl eframe::App for App {
                             self.state.save();
                         }
                         ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
+                        let jump_to_page = egui::Button::new(tr(lang, "跳到頁面…"))
+                            .shortcut_text(ctx.format_shortcut(&page_jump::SHORTCUT));
+                        if ui.add_enabled(can_jump_to_page, jump_to_page).clicked() {
+                            self.open_page_jump();
+                            ui.close_menu();
+                        }
                         ui.separator();
                         ui.menu_button(tr(lang, "閱讀模式"), |ui| {
                             for (continuous, label) in [(false, "逐頁閱讀"), (true, "直向連續捲動")]
@@ -7640,6 +7710,9 @@ impl eframe::App for App {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
+                        if page_jump_open {
+                            ui.disable();
+                        }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         ui.label(body);
                     });
@@ -7647,6 +7720,9 @@ impl eframe::App for App {
 
             // ── 狀態列 / 翻頁按鈕 / 頁碼滑桿 ──
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+                if page_jump_open {
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
                     if self.video_player.is_some() {
                         if ui
@@ -7769,6 +7845,15 @@ impl eframe::App for App {
                             self.playback_button();
                         }
                     }
+                    if let Some(label) = &page_number_text {
+                        if ui
+                            .button(label)
+                            .on_hover_text(tr(lang, "跳到頁面…"))
+                            .clicked()
+                        {
+                            self.open_page_jump();
+                        }
+                    }
                     ui.label(&status_text);
                 });
             });
@@ -7778,6 +7863,9 @@ impl eframe::App for App {
                     .collapsible(false)
                     .resizable(false)
                     .show(ctx, |ui| {
+                        if page_jump_open {
+                            ui.disable();
+                        }
                         ui.label(tr(self.state.language, "每張圖片切換間隔（秒）"));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.playback_interval_text)
@@ -7826,6 +7914,9 @@ impl eframe::App for App {
                     .min_width(180.0)
                     .max_width(640.0)
                     .show(ctx, |ui| {
+                        if page_jump_open {
+                            ui.disable();
+                        }
                         if self.state.continuous_reading {
                             if let Some(book) = self.book.as_ref() {
                                 let previous = self.state.continuous_toc;
@@ -7984,6 +8075,9 @@ impl eframe::App for App {
                 egui::Frame::none().fill(egui::Color32::from_gray(if browsing { 12 } else { 24 })),
             )
             .show(ctx, |ui| {
+                if page_jump_open {
+                    ui.disable();
+                }
                 if browsing {
                     self.thumbs_ui(ui, &mut actions);
                     return;
@@ -8148,7 +8242,8 @@ impl eframe::App for App {
                             i.pointer.button_clicked(egui::PointerButton::Secondary),
                         )
                     });
-                    if pos.is_some_and(|p| panel.contains(p) && rect.contains(p)) {
+                    if !page_jump_open && pos.is_some_and(|p| panel.contains(p) && rect.contains(p))
+                    {
                         nav = mouse_page_nav(left, right, self.state.mouse_left_button_next);
                         if middle {
                             toggle_magnifier = true;
@@ -8238,6 +8333,17 @@ impl eframe::App for App {
                     }
                 }
             });
+
+        if let Some(dialog) = &mut self.page_jump {
+            let outcome = dialog.show(ctx, len, lang);
+            if let page_jump::Outcome::Jump(page) = outcome {
+                new_page = Some(page);
+            }
+            if !matches!(outcome, page_jump::Outcome::Pending) {
+                self.page_jump = None;
+                ctx.request_repaint();
+            }
+        }
 
         if (!continuous && pending) || ctx.input(|i| i.viewport().minimized == Some(true)) {
             // The previous view may be drawn while the new pages are still loading.
@@ -8390,7 +8496,10 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        if matches!(self.playback, Playback::Forward | Playback::Reverse) {
+        if !page_jump_open
+            && self.page_jump.is_none()
+            && matches!(self.playback, Playback::Forward | Playback::Reverse)
+        {
             if self.book.is_none() && self.loading.is_none() {
                 self.stop_playback();
             } else if self.book.is_some() && self.loading.is_none() {

@@ -86,6 +86,7 @@ When a file is opened, the right side switches to the reading or video playback 
 | `Shift + ←` / `Shift + →` | Move one page or one spread, depending on the current viewing mode |
 | `PageDown` / `PageUp` | Move forward / backward by 10 pages; stops at the first or last page |
 | `Home` / `End` | First page / last page |
+| `Ctrl + G` (Windows), `⌘G` (macOS), or click the page counter | Enter a page number in the current book. Press `Enter` to jump or `Esc` to cancel. A number above the page count shows a notice and opens the last page on confirmation |
 | Click the left / right mouse button (paged reading) | Previous page / next page by default. Swap under **View → Mouse page buttons**. |
 | Left-click an image (continuous vertical scroll) | Click within the upper half of the reading area for the previous page, or the lower half for the next page. Right-click has no page-turn action. |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
@@ -130,6 +131,7 @@ Video volume is retained when switching between videos and is remembered after r
 Open an image, comic archive, or PDF and choose **View → Reading Mode → Continuous Vertical Scroll**. Pages are stacked vertically and fit to the width of the reading area. Scroll with the mouse wheel or by dragging the image. Choose **Paged** to return to single-page or double-page viewing and use fixed zoom.
 
 - The **Pages** sidebar defaults to **Thumbnails** and can switch to **List**. Click an entry to jump to that page. If the sidebar is hidden, choose **View → Show Sidebar**.
+- **View → Go to Page…** aligns the selected page with the top of the reading area and updates the sidebar. It also works in paged mode, where double-page view opens the spread containing the selected page.
 - When opening at a specific page or resuming a book, the sidebar highlights that page and brings it into view. The highlight follows as you scroll or turn pages. Resuming also restores the position within the page.
 - With **Mark as read** or **Move to Trash** enabled, eligible books reopen at the first page so the reader can track whether you finish them in the current session.
 - The midpoint of the visible reading area divides the left-click zones, even when partway down a tall image.
