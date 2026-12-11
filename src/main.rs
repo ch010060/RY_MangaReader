@@ -6768,63 +6768,74 @@ impl App {
             .as_ref()
             .and_then(|c| self.entries.iter().position(|e| &e.path == c))
             .map(|i| i + offset);
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(r) = cur_row {
-            if self.list_seen != r {
-                area = area.vertical_scroll_offset(
-                    (r as f32 * row_h - ui.available_height() / 2.0).max(0.0),
-                );
-                self.list_seen = r;
-            }
-        }
-
-        area.show_rows(ui, row_h, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for row in range {
-                if has_parent && row == 0 {
-                    let resp = Self::sidebar_list_row(ui, row_h, EntryKind::Folder, "..", false, true);
-                    if resp.clicked() {
-                        if let Some(p) = &parent {
-                            actions.push(UiAction::Browse(p.clone()));
-                        }
-                    }
-                    continue;
+        let row_spacing = 2.0;
+        let row_pitch = row_h + row_spacing;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = row_spacing;
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some(r) = cur_row {
+                if self.list_seen != r {
+                    area = area.vertical_scroll_offset(
+                        (r as f32 * row_pitch - ui.available_height() / 2.0).max(0.0),
+                    );
+                    self.list_seen = r;
                 }
-                let entry_index = filtered[row - offset];
-                let e = &self.entries[entry_index];
-                let selected = current_file.as_ref() == Some(&e.path)
-                    || (self.book.is_none()
-                        && self.video_player.is_none()
-                        && self.loading.is_none()
-                        && self.selected_thumb == Some(entry_index));
-                let resp = Self::sidebar_list_row(
-                    ui,
-                    row_h,
-                    e.kind,
-                    &display_name(&e.name),
-                    selected,
-                    false,
-                );
-                let clicked = resp.clicked();
-                let double_clicked = resp.double_clicked();
-                let _ = resp.on_hover_ui(|ui| {
-                    ui.label(display_name(&e.name));
-                    ui.label(egui::RichText::new(format_entry_info(e)).small().color(theme::TEXT_SECONDARY));
-                });
-                if clicked {
-                    self.list_seen = row;
-                    if self.book.is_none() && self.video_player.is_none() && self.loading.is_none()
-                    {
-                        self.selected_thumb = Some(entry_index);
-                        self.scroll_to_selected = true;
-                        if double_clicked {
+            }
+
+            area.show_rows(ui, row_h, total, |ui, range| {
+                for row in range {
+                    if has_parent && row == 0 {
+                        let resp =
+                            Self::sidebar_list_row(ui, row_h, EntryKind::Folder, "..", false, true);
+                        if resp.clicked() {
+                            if let Some(p) = &parent {
+                                actions.push(UiAction::Browse(p.clone()));
+                            }
+                        }
+                        continue;
+                    }
+                    let entry_index = filtered[row - offset];
+                    let e = &self.entries[entry_index];
+                    let selected = current_file.as_ref() == Some(&e.path)
+                        || (self.book.is_none()
+                            && self.video_player.is_none()
+                            && self.loading.is_none()
+                            && self.selected_thumb == Some(entry_index));
+                    let resp = Self::sidebar_list_row(
+                        ui,
+                        row_h,
+                        e.kind,
+                        &display_name(&e.name),
+                        selected,
+                        false,
+                    );
+                    let clicked = resp.clicked();
+                    let double_clicked = resp.double_clicked();
+                    let _ = resp.on_hover_ui(|ui| {
+                        ui.label(display_name(&e.name));
+                        ui.label(
+                            egui::RichText::new(format_entry_info(e))
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                    if clicked {
+                        self.list_seen = row;
+                        if self.book.is_none()
+                            && self.video_player.is_none()
+                            && self.loading.is_none()
+                        {
+                            self.selected_thumb = Some(entry_index);
+                            self.scroll_to_selected = true;
+                            if double_clicked {
+                                actions.push(UiAction::Open(e.path.clone()));
+                            }
+                        } else {
                             actions.push(UiAction::Open(e.path.clone()));
                         }
-                    } else {
-                        actions.push(UiAction::Open(e.path.clone()));
                     }
                 }
-            }
+            });
         });
     }
 
@@ -6858,44 +6869,48 @@ impl App {
         let total = filtered.len() + 1; // 第 0 列是「..」
         let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(24.0);
         let visible_page_row = filtered.iter().position(|&i| i == self.page).map(|i| i + 1);
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(page_row) = visible_page_row.filter(|r| self.list_seen != *r) {
-            area = area.vertical_scroll_offset(
-                (page_row as f32 * row_h - ui.available_height() / 2.0).max(0.0),
-            );
-            self.list_seen = page_row;
-        }
-
-        area.show_rows(ui, row_h, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for row in range {
-                if row == 0 {
-                    let label = format!(".. ({})", tr(self.state.language, "關閉，回到縮圖"));
-                    if Self::sidebar_list_row(ui, row_h, EntryKind::Folder, &label, false, true)
-                        .clicked()
-                    {
-                        actions.push(UiAction::CloseBook);
-                    }
-                    continue;
-                }
-                let i = filtered[row - 1];
-                let full = self.book.as_ref().map(|b| b.name(i)).unwrap_or_default();
-                let short = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_string();
-                let resp = Self::sidebar_list_row(
-                    ui,
-                    row_h,
-                    EntryKind::Image,
-                    &display_name(&short),
-                    i == self.page,
-                    false,
+        let row_spacing = 2.0;
+        let row_pitch = row_h + row_spacing;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = row_spacing;
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some(page_row) = visible_page_row.filter(|r| self.list_seen != *r) {
+                area = area.vertical_scroll_offset(
+                    (page_row as f32 * row_pitch - ui.available_height() / 2.0).max(0.0),
                 );
-                let clicked = resp.clicked();
-                let _ = resp.on_hover_text(display_name(&full));
-                if clicked {
-                    self.list_seen = i;
-                    actions.push(UiAction::GotoPage(i));
-                }
+                self.list_seen = page_row;
             }
+
+            area.show_rows(ui, row_h, total, |ui, range| {
+                for row in range {
+                    if row == 0 {
+                        let label = format!(".. ({})", tr(self.state.language, "關閉，回到縮圖"));
+                        if Self::sidebar_list_row(ui, row_h, EntryKind::Folder, &label, false, true)
+                            .clicked()
+                        {
+                            actions.push(UiAction::CloseBook);
+                        }
+                        continue;
+                    }
+                    let i = filtered[row - 1];
+                    let full = self.book.as_ref().map(|b| b.name(i)).unwrap_or_default();
+                    let short = full.rsplit(['/', '\\']).next().unwrap_or(&full).to_string();
+                    let resp = Self::sidebar_list_row(
+                        ui,
+                        row_h,
+                        EntryKind::Image,
+                        &display_name(&short),
+                        i == self.page,
+                        false,
+                    );
+                    let clicked = resp.clicked();
+                    let _ = resp.on_hover_text(display_name(&full));
+                    if clicked {
+                        self.list_seen = i;
+                        actions.push(UiAction::GotoPage(i));
+                    }
+                }
+            });
         });
     }
 }
