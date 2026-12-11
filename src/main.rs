@@ -9472,6 +9472,8 @@ fn main() -> eframe::Result<()> {
             #[cfg(target_os = "macos")]
             macos_open::set_ctx(&cc.egui_ctx);
             theme::apply_theme(&cc.egui_ctx);
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
             Ok(Box::new(App::new(arg, cc.egui_ctx.clone())))
         }),
     )
