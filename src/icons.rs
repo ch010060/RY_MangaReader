@@ -58,7 +58,7 @@ pub(crate) fn icon_button(
             painter.rect_stroke(
                 rect,
                 theme::ROUNDING_CONTROL,
-                egui::Stroke::new(1.0, theme::accent_border()),
+                egui::Stroke::new(1.0_f32, theme::accent_border()),
             );
         } else if response.is_pointer_button_down_on() {
             painter.rect_filled(rect, theme::ROUNDING_CONTROL, theme::SURFACE_ACTIVE);
@@ -105,19 +105,19 @@ pub(crate) fn mode_chip(
         let (fill, stroke, fg) = if active {
             (
                 theme::accent_soft(),
-                egui::Stroke::new(1.0, theme::accent_border()),
+                egui::Stroke::new(1.0_f32, theme::accent_border()),
                 theme::ACCENT_TEXT,
             )
         } else if response.hovered() {
             (
                 theme::SURFACE_HOVER,
-                egui::Stroke::new(1.0, theme::BORDER_STRONG),
+                egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
                 theme::TEXT_PRIMARY,
             )
         } else {
             (
                 theme::SURFACE_CONTROL,
-                egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                 theme::TEXT_SECONDARY,
             )
         };
@@ -145,7 +145,7 @@ pub(crate) fn paint_control_icon(
 ) {
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.42;
-    let stroke = egui::Stroke::new(1.5, color);
+    let stroke = egui::Stroke::new(1.5_f32, color);
 
     match icon {
         ControlIcon::PrevBook => {
@@ -302,7 +302,7 @@ pub(crate) fn paint_control_icon(
 
 pub(crate) fn paint_tree_drive_icon(p: &egui::Painter, rect: egui::Rect) {
     let body = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 9.5));
-    let stroke = egui::Stroke::new(1.2, theme::TEXT_SECONDARY);
+    let stroke = egui::Stroke::new(1.2_f32, theme::TEXT_SECONDARY);
     p.rect_filled(
         body,
         2.0,
@@ -314,7 +314,7 @@ pub(crate) fn paint_tree_drive_icon(p: &egui::Painter, rect: egui::Rect) {
             egui::pos2(body.left() + 2.0, body.bottom() - 3.5),
             egui::pos2(body.right() - 2.0, body.bottom() - 3.5),
         ],
-        egui::Stroke::new(0.9, theme::BORDER_STRONG),
+        egui::Stroke::new(0.9_f32, theme::BORDER_STRONG),
     );
     p.circle_filled(
         egui::pos2(body.right() - 3.0, body.bottom() - 1.8),
@@ -334,7 +334,7 @@ pub(crate) fn paint_tree_folder_icon(p: &egui::Painter, rect: egui::Rect, color:
         box_rect.max,
     );
     let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 46);
-    let stroke = egui::Stroke::new(1.2, color);
+    let stroke = egui::Stroke::new(1.2_f32, color);
     p.rect_filled(tab, 1.5, fill);
     p.rect_stroke(tab, 1.5, stroke);
     p.rect_filled(body, 2.0, fill);
@@ -352,13 +352,13 @@ pub(crate) fn paint_entry_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryK
                 2.0,
                 egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             );
-            p.rect_stroke(box_rect, 2.0, egui::Stroke::new(1.2, color));
+            p.rect_stroke(box_rect, 2.0, egui::Stroke::new(1.2_f32, color));
             let cx = box_rect.center().x;
             for step in 0..3 {
                 let y = box_rect.top() + 2.5 + step as f32 * 3.0;
                 p.line_segment(
                     [egui::pos2(cx, y), egui::pos2(cx, y + 1.5)],
-                    egui::Stroke::new(1.2, color),
+                    egui::Stroke::new(1.2_f32, color),
                 );
             }
             p.rect_filled(
@@ -378,20 +378,20 @@ pub(crate) fn paint_entry_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryK
                 1.8,
                 egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28),
             );
-            p.rect_stroke(doc, 1.8, egui::Stroke::new(1.2, color));
+            p.rect_stroke(doc, 1.8, egui::Stroke::new(1.2_f32, color));
             p.line_segment(
                 [
                     egui::pos2(doc.left() + 2.5, doc.center().y - 1.0),
                     egui::pos2(doc.right() - 2.5, doc.center().y - 1.0),
                 ],
-                egui::Stroke::new(1.2, color),
+                egui::Stroke::new(1.2_f32, color),
             );
             p.line_segment(
                 [
                     egui::pos2(doc.left() + 2.5, doc.center().y + 2.5),
                     egui::pos2(doc.right() - 4.0, doc.center().y + 2.5),
                 ],
-                egui::Stroke::new(1.2, color),
+                egui::Stroke::new(1.2_f32, color),
             );
         }
         EntryKind::Video => {
@@ -402,7 +402,7 @@ pub(crate) fn paint_entry_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryK
                 2.0,
                 egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
             );
-            p.rect_stroke(frame, 2.0, egui::Stroke::new(1.2, color));
+            p.rect_stroke(frame, 2.0, egui::Stroke::new(1.2_f32, color));
             let c = frame.center();
             p.add(egui::Shape::convex_polygon(
                 vec![
@@ -417,7 +417,7 @@ pub(crate) fn paint_entry_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryK
         EntryKind::Image => {
             let frame = egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 11.0));
             let color = theme::TEXT_SECONDARY;
-            p.rect_stroke(frame, 2.0, egui::Stroke::new(1.15, color));
+            p.rect_stroke(frame, 2.0, egui::Stroke::new(1.15_f32, color));
             p.circle_filled(
                 egui::pos2(frame.left() + 3.6, frame.top() + 3.6),
                 1.1,
@@ -431,7 +431,7 @@ pub(crate) fn paint_entry_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryK
                     egui::pos2(frame.right() - 3.6, frame.center().y - 0.3),
                     egui::pos2(frame.right() - 1.8, frame.bottom() - 2.2),
                 ],
-                egui::Stroke::new(1.1, color),
+                egui::Stroke::new(1.1_f32, color),
             ));
         }
     }

@@ -167,7 +167,7 @@ impl Overlay<'_> {
             panel_rect,
             6.0,
             egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28),
             ),
         );

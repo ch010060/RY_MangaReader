@@ -376,7 +376,8 @@ impl Player {
             .unwrap_or(self.video_elapsed_ms.get())
     }
     fn set_state(&mut self, new_state: PlayerState) {
-        self.player_state.set(new_state)
+        self.player_state.set(new_state);
+        self.ctx_ref.request_repaint();
     }
     /// Pause the stream.
     pub fn pause(&mut self) {
@@ -487,10 +488,13 @@ impl Player {
         }));
 
         let video_streamer_ref = Arc::downgrade(&self.video_streamer);
+        let player_state = self.player_state.clone();
 
         let video_timer_guard = self.video_timer.schedule_repeating(wait_duration, move || {
             play(&video_streamer_ref);
-            ctx.request_repaint();
+            if !matches!(player_state.get(), PlayerState::Paused | PlayerState::Stopped) {
+                ctx.request_repaint();
+            }
         });
 
         self.video_thread = Some(video_timer_guard);
@@ -1167,10 +1171,16 @@ impl Player {
         if let Some(streamer) = streamer.take() {
             let message_sender = self.message_sender.clone();
             let streamer = streamer.clone();
+            let ctx = self.ctx_ref.clone();
             std::thread::spawn(move || {
                 let mut streamer = streamer.lock();
                 streamer.cycle_stream();
-                message_sender.send(PlayerMessage::StreamCycled(streamer.stream_type()))
+                if message_sender
+                    .send(PlayerMessage::StreamCycled(streamer.stream_type()))
+                    .is_ok()
+                {
+                    ctx.request_repaint();
+                }
             });
         };
     }
