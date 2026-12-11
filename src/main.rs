@@ -3621,9 +3621,15 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "點擊切換縮放模式") => "点击切换缩放模式",
         (Language::English, "點擊切換縮放模式") => "Cycle fit mode (1 / 2 / 3)",
         (Language::Japanese, "點擊切換縮放模式") => "表示倍率を切替 (1 / 2 / 3)",
-        (Language::SimplifiedChinese, "點擊切換逐頁 / 連續捲動") => "点击切换逐页 / 连续滚动",
-        (Language::English, "點擊切換逐頁 / 連續捲動") => "Toggle paged / continuous scroll",
-        (Language::Japanese, "點擊切換逐頁 / 連續捲動") => "ページ送り / 縦スクロールを切替",
+        (Language::SimplifiedChinese, "點擊切換逐頁 / 連續捲動") => {
+            "点击切换逐页 / 连续滚动"
+        }
+        (Language::English, "點擊切換逐頁 / 連續捲動") => {
+            "Toggle paged / continuous scroll"
+        }
+        (Language::Japanese, "點擊切換逐頁 / 連續捲動") => {
+            "ページ送り / 縦スクロールを切替"
+        }
         (Language::SimplifiedChinese, "點擊切換縮圖模式") => "点击切换缩略图模式",
         (Language::English, "點擊切換縮圖模式") => "Toggle standard / compact thumbnails",
         (Language::Japanese, "點擊切換縮圖模式") => "サムネイル表示密度を切替",
@@ -6219,9 +6225,7 @@ impl App {
                             for (pos, item) in show_indices.iter().enumerate() {
                                 if pos > 0 {
                                     ui.label(
-                                        egui::RichText::new("›")
-                                            .small()
-                                            .color(theme::TEXT_MUTED),
+                                        egui::RichText::new("›").small().color(theme::TEXT_MUTED),
                                     );
                                 }
                                 match *item {
@@ -6237,13 +6241,13 @@ impl App {
                                         let (label, target) = &crumbs[i];
                                         let is_last = i + 1 == total;
                                         let btn = egui::Button::new(
-                                            egui::RichText::new(label)
-                                                .size(12.5)
-                                                .color(if is_last {
+                                            egui::RichText::new(label).size(12.5).color(
+                                                if is_last {
                                                     theme::TEXT_PRIMARY
                                                 } else {
                                                     theme::TEXT_SECONDARY
-                                                }),
+                                                },
+                                            ),
                                         )
                                         .fill(if is_last {
                                             theme::SURFACE_CONTROL
@@ -6417,7 +6421,11 @@ impl App {
                         if !compact {
                             let card = cell.shrink(3.0);
                             if selected {
-                                painter.rect_filled(card, theme::ROUNDING_CARD, theme::accent_soft());
+                                painter.rect_filled(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    theme::accent_soft(),
+                                );
                                 painter.rect_stroke(
                                     card,
                                     theme::ROUNDING_CARD,
@@ -6435,7 +6443,11 @@ impl App {
                                     egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
                                 );
                             } else {
-                                painter.rect_filled(card, theme::ROUNDING_CARD, theme::SURFACE_CARD);
+                                painter.rect_filled(
+                                    card,
+                                    theme::ROUNDING_CARD,
+                                    theme::SURFACE_CARD,
+                                );
                                 painter.rect_stroke(
                                     card,
                                     theme::ROUNDING_CARD,
@@ -6443,11 +6455,7 @@ impl App {
                                 );
                             }
                         } else if resp.hovered() {
-                            painter.rect_filled(
-                                cell.shrink(1.0),
-                                4.0,
-                                theme::SURFACE_HOVER,
-                            );
+                            painter.rect_filled(cell.shrink(1.0), 4.0, theme::SURFACE_HOVER);
                         }
 
                         let area = egui::Rect::from_min_size(
@@ -6517,9 +6525,7 @@ impl App {
                                         self.entries[idx].ext.to_uppercase(),
                                         theme::BADGE_ARCHIVE,
                                     )),
-                                    EntryKind::Pdf => {
-                                        Some(("PDF".to_owned(), theme::BADGE_PDF))
-                                    }
+                                    EntryKind::Pdf => Some(("PDF".to_owned(), theme::BADGE_PDF)),
                                     EntryKind::Video => Some((
                                         self.entries[idx].ext.to_uppercase(),
                                         theme::BADGE_VIDEO,
@@ -6723,7 +6729,8 @@ impl App {
                 theme::TEXT_PRIMARY
             };
             let font_id = egui::TextStyle::Body.resolve(ui.style());
-            let mut job = egui::text::LayoutJob::simple(label.to_owned(), font_id, color, max_text_w);
+            let mut job =
+                egui::text::LayoutJob::simple(label.to_owned(), font_id, color, max_text_w);
             job.wrap.max_rows = 1;
             job.wrap.break_anywhere = true;
             job.wrap.overflow_character = Some('…');
@@ -7749,324 +7756,350 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("menu")
                 .frame(theme::chrome_bar_frame())
                 .show(ctx, |ui| {
-                if overlay_blocks_input {
-                    ui.disable();
-                }
-                egui::menu::bar(ui, |ui| {
-                    ui.menu_button(tr(lang, "檔案"), |ui| {
-                        ui.set_min_width(260.0);
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if ui.button(tr(lang, "開啟檔案…  (Ctrl+O)")).clicked() {
-                            want_open_file = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "開啟資料夾…")).clicked() {
-                            want_open_dir = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "重新整理  (F5)")).clicked() {
-                            want_refresh = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "刪除縮圖暫存檔")).clicked() {
-                            self.about_stats = None;
-                            let message = match self.thumbnail_disk_cache.clear() {
-                                Ok(_) => "已清除縮圖暫存檔",
-                                Err(_) => "清除縮圖暫存檔失敗",
-                            };
-                            self.notice = Some((message.to_string(), Instant::now()));
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
-                            self.state.clear_reading_history();
-                            self.validated_read.clear();
-                            self.cancel_pending_finish();
-                            clear_tree_expansion_state(ctx, &self.tree_roots);
-                            self.saved_page = self.page;
-                            self.notice =
-                                Some(("已清除閱覽紀錄與上次位置".to_string(), Instant::now()));
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "關閉並回到縮圖  (Esc)")).clicked() {
-                            close_requested = true;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(tr(lang, "離開")).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button(tr(lang, "檢視"), |ui| {
-                        ui.set_min_width(190.0);
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if ui
-                            .checkbox(&mut self.show_sidebar, tr(lang, "顯示側邊欄"))
-                            .changed()
-                        {
-                            self.state.show_sidebar = Some(self.show_sidebar);
-                            self.state.save();
-                        }
-                        ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
-                        let jump_to_page = egui::Button::new(tr(lang, "跳到頁面…"))
-                            .shortcut_text(ctx.format_shortcut(&page_jump::SHORTCUT));
-                        if ui.add_enabled(can_jump_to_page, jump_to_page).clicked() {
-                            self.open_page_jump();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.menu_button(tr(lang, "閱讀模式"), |ui| {
-                            for (continuous, label) in [(false, "逐頁閱讀"), (true, "直向連續捲動")]
+                    if overlay_blocks_input {
+                        ui.disable();
+                    }
+                    egui::menu::bar(ui, |ui| {
+                        ui.menu_button(tr(lang, "檔案"), |ui| {
+                            ui.set_min_width(260.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui.button(tr(lang, "開啟檔案…  (Ctrl+O)")).clicked() {
+                                want_open_file = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "開啟資料夾…")).clicked() {
+                                want_open_dir = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "重新整理  (F5)")).clicked() {
+                                want_refresh = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "刪除縮圖暫存檔")).clicked() {
+                                self.about_stats = None;
+                                let message = match self.thumbnail_disk_cache.clear() {
+                                    Ok(_) => "已清除縮圖暫存檔",
+                                    Err(_) => "清除縮圖暫存檔失敗",
+                                };
+                                self.notice = Some((message.to_string(), Instant::now()));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
+                                self.state.clear_reading_history();
+                                self.validated_read.clear();
+                                self.cancel_pending_finish();
+                                clear_tree_expansion_state(ctx, &self.tree_roots);
+                                self.saved_page = self.page;
+                                self.notice =
+                                    Some(("已清除閱覽紀錄與上次位置".to_string(), Instant::now()));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang, "關閉並回到縮圖  (Esc)")).clicked() {
+                                close_requested = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(tr(lang, "離開")).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.menu_button(tr(lang, "檢視"), |ui| {
+                            ui.set_min_width(190.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui
+                                .checkbox(&mut self.show_sidebar, tr(lang, "顯示側邊欄"))
+                                .changed()
                             {
-                                let choice = ui.radio(
-                                    self.state.continuous_reading == continuous,
-                                    tr(lang, label),
-                                );
-                                if choice.clicked() {
-                                    self.set_continuous_reading(continuous, ctx);
-                                    ui.close_menu();
-                                }
+                                self.state.show_sidebar = Some(self.show_sidebar);
+                                self.state.save();
                             }
-                        });
-                        let paged_controls = !self.state.continuous_reading || self.book.is_none();
-                        ui.add_enabled(
-                            paged_controls,
-                            egui::Checkbox::new(&mut self.spread, tr(lang, "雙頁並排  (S)")),
-                        );
-                        ui.add_enabled(
-                            paged_controls,
-                            egui::Checkbox::new(
-                                &mut self.cover_alone,
-                                tr(lang, "封面單獨顯示  (C)"),
-                            ),
-                        );
-                        ui.menu_button(tr(lang, "讀完換作品時"), |ui| {
-                            for (action, label) in [
-                                (FinishAction::None, "無動作"),
-                                (FinishAction::MarkRead, "標記已讀"),
-                                (FinishAction::Recycle, "移到回收桶"),
-                            ] {
-                                if ui
-                                    .radio(self.state.finish_action == action, tr(lang, label))
-                                    .clicked()
+                            ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
+                            let jump_to_page = egui::Button::new(tr(lang, "跳到頁面…"))
+                                .shortcut_text(ctx.format_shortcut(&page_jump::SHORTCUT));
+                            if ui.add_enabled(can_jump_to_page, jump_to_page).clicked() {
+                                self.open_page_jump();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.menu_button(tr(lang, "閱讀模式"), |ui| {
+                                for (continuous, label) in
+                                    [(false, "逐頁閱讀"), (true, "直向連續捲動")]
                                 {
-                                    if self.state.finish_action != action {
-                                        finish_action = Some(action);
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                        ui.add_enabled(
-                            paged_controls,
-                            egui::Checkbox::new(&mut self.rtl, tr(lang, "雙頁由右至左排列  (R)")),
-                        );
-                        ui.separator();
-                        ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
-                            if !paged_controls {
-                                ui.label(tr(lang, "左鍵點畫面上半區回上一頁，下半區到下一頁"));
-                                return;
-                            }
-                            let previous = self.state.mouse_left_button_next;
-                            for (left_next, label) in [
-                                (false, "左鍵上一頁、右鍵下一頁"),
-                                (true, "左鍵下一頁、右鍵上一頁"),
-                            ] {
-                                if ui
-                                    .radio_value(
-                                        &mut self.state.mouse_left_button_next,
-                                        left_next,
+                                    let choice = ui.radio(
+                                        self.state.continuous_reading == continuous,
                                         tr(lang, label),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.close_menu();
+                                    );
+                                    if choice.clicked() {
+                                        self.set_continuous_reading(continuous, ctx);
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
-                            if self.state.mouse_left_button_next != previous {
-                                self.save_due = Some(Instant::now() + Duration::from_secs(1));
-                            }
-                        });
-                        ui.separator();
-                        ui.add_enabled_ui(paged_controls, |ui| {
-                            ui.radio_value(&mut self.fit, Fit::Window, tr(lang, "符合視窗  (1)"));
-                            ui.radio_value(&mut self.fit, Fit::Width, tr(lang, "符合寬度  (2)"));
-                            ui.radio_value(&mut self.fit, Fit::Original, tr(lang, "原始大小  (3)"));
-                            let fixed_zoom = tr(lang, "固定縮放比例");
-                            let label = match self.fit {
-                                Fit::Fixed(percent) => format!("{fixed_zoom} ({percent}%)"),
-                                _ => fixed_zoom.to_owned(),
-                            };
-                            ui.menu_button(label, |ui| {
-                                for percent in FIXED_ZOOM_PRESETS {
-                                    let label = if percent == 100 {
-                                        tr(lang, "100%（重設倍率）").to_owned()
-                                    } else {
-                                        format!("{percent}%")
-                                    };
+                            });
+                            let paged_controls =
+                                !self.state.continuous_reading || self.book.is_none();
+                            ui.add_enabled(
+                                paged_controls,
+                                egui::Checkbox::new(&mut self.spread, tr(lang, "雙頁並排  (S)")),
+                            );
+                            ui.add_enabled(
+                                paged_controls,
+                                egui::Checkbox::new(
+                                    &mut self.cover_alone,
+                                    tr(lang, "封面單獨顯示  (C)"),
+                                ),
+                            );
+                            ui.menu_button(tr(lang, "讀完換作品時"), |ui| {
+                                for (action, label) in [
+                                    (FinishAction::None, "無動作"),
+                                    (FinishAction::MarkRead, "標記已讀"),
+                                    (FinishAction::Recycle, "移到回收桶"),
+                                ] {
                                     if ui
-                                        .radio_value(&mut self.fit, Fit::Fixed(percent), label)
+                                        .radio(self.state.finish_action == action, tr(lang, label))
+                                        .clicked()
+                                    {
+                                        if self.state.finish_action != action {
+                                            finish_action = Some(action);
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            ui.add_enabled(
+                                paged_controls,
+                                egui::Checkbox::new(
+                                    &mut self.rtl,
+                                    tr(lang, "雙頁由右至左排列  (R)"),
+                                ),
+                            );
+                            ui.separator();
+                            ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
+                                if !paged_controls {
+                                    ui.label(tr(lang, "左鍵點畫面上半區回上一頁，下半區到下一頁"));
+                                    return;
+                                }
+                                let previous = self.state.mouse_left_button_next;
+                                for (left_next, label) in [
+                                    (false, "左鍵上一頁、右鍵下一頁"),
+                                    (true, "左鍵下一頁、右鍵上一頁"),
+                                ] {
+                                    if ui
+                                        .radio_value(
+                                            &mut self.state.mouse_left_button_next,
+                                            left_next,
+                                            tr(lang, label),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close_menu();
+                                    }
+                                }
+                                if self.state.mouse_left_button_next != previous {
+                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                                }
+                            });
+                            ui.separator();
+                            ui.add_enabled_ui(paged_controls, |ui| {
+                                ui.radio_value(
+                                    &mut self.fit,
+                                    Fit::Window,
+                                    tr(lang, "符合視窗  (1)"),
+                                );
+                                ui.radio_value(
+                                    &mut self.fit,
+                                    Fit::Width,
+                                    tr(lang, "符合寬度  (2)"),
+                                );
+                                ui.radio_value(
+                                    &mut self.fit,
+                                    Fit::Original,
+                                    tr(lang, "原始大小  (3)"),
+                                );
+                                let fixed_zoom = tr(lang, "固定縮放比例");
+                                let label = match self.fit {
+                                    Fit::Fixed(percent) => format!("{fixed_zoom} ({percent}%)"),
+                                    _ => fixed_zoom.to_owned(),
+                                };
+                                ui.menu_button(label, |ui| {
+                                    for percent in FIXED_ZOOM_PRESETS {
+                                        let label = if percent == 100 {
+                                            tr(lang, "100%（重設倍率）").to_owned()
+                                        } else {
+                                            format!("{percent}%")
+                                        };
+                                        if ui
+                                            .radio_value(&mut self.fit, Fit::Fixed(percent), label)
+                                            .clicked()
+                                        {
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            });
+                            ui.menu_button(tr(lang, "縮放演算法"), |ui| {
+                                for (filter, label) in [
+                                    (Resampling::Linear, "雙線性（快速）"),
+                                    (Resampling::Bicubic, "雙三次（Bicubic）"),
+                                    (Resampling::Lanczos3, "Lanczos3"),
+                                ] {
+                                    if ui
+                                        .radio_value(
+                                            &mut self.state.resampling,
+                                            filter,
+                                            tr(lang, label),
+                                        )
                                         .clicked()
                                     {
                                         ui.close_menu();
                                     }
                                 }
                             });
-                        });
-                        ui.menu_button(tr(lang, "縮放演算法"), |ui| {
-                            for (filter, label) in [
-                                (Resampling::Linear, "雙線性（快速）"),
-                                (Resampling::Bicubic, "雙三次（Bicubic）"),
-                                (Resampling::Lanczos3, "Lanczos3"),
-                            ] {
-                                if ui
-                                    .radio_value(
-                                        &mut self.state.resampling,
-                                        filter,
+                            ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
+                                ui.add_enabled_ui(
+                                    self.book.is_some() && self.video_player.is_none(),
+                                    |ui| {
+                                        for (rotation, label) in [
+                                            (self.rotation.left(), "向左旋轉 90°"),
+                                            (self.rotation.right(), "向右旋轉 90°"),
+                                            (Rotation::default(), "重設旋轉"),
+                                        ] {
+                                            if ui.button(tr(lang, label)).clicked() {
+                                                self.rotation = rotation;
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
+                            ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
+                            ui.separator();
+                            ui.menu_button(tr(lang, "縮圖模式"), |ui| {
+                                for (mode, label) in [
+                                    (ThumbnailMode::Standard, "一般模式"),
+                                    (ThumbnailMode::Compact, "緊密模式"),
+                                ] {
+                                    let choice = ui.radio_value(
+                                        &mut self.state.thumbnail_mode,
+                                        mode,
                                         tr(lang, label),
+                                    );
+                                    if choice.changed() {
+                                        self.scroll_to_selected |= self.selected_thumb.is_some();
+                                        self.save_due =
+                                            Some(Instant::now() + Duration::from_secs(1));
+                                    }
+                                    if choice.clicked() {
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
+                                let previous = self.state.thumbnail_workers;
+                                let capacity = self.thumb_worker_capacity;
+                                if ui
+                                    .selectable_label(
+                                        previous.is_none(),
+                                        format!("{}  ({capacity})", tr(lang, "自動（全速）")),
                                     )
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    self.state.thumbnail_workers = None;
                                 }
-                            }
-                        });
-                        ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
-                            ui.add_enabled_ui(
-                                self.book.is_some() && self.video_player.is_none(),
-                                |ui| {
-                                    for (rotation, label) in [
-                                        (self.rotation.left(), "向左旋轉 90°"),
-                                        (self.rotation.right(), "向右旋轉 90°"),
-                                        (Rotation::default(), "重設旋轉"),
-                                    ] {
-                                        if ui.button(tr(lang, label)).clicked() {
-                                            self.rotation = rotation;
-                                            ui.close_menu();
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
-                        ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
-                        ui.separator();
-                        ui.menu_button(tr(lang, "縮圖模式"), |ui| {
-                            for (mode, label) in [
-                                (ThumbnailMode::Standard, "一般模式"),
-                                (ThumbnailMode::Compact, "緊密模式"),
-                            ] {
-                                let choice = ui.radio_value(
-                                    &mut self.state.thumbnail_mode,
-                                    mode,
-                                    tr(lang, label),
-                                );
-                                if choice.changed() {
-                                    self.scroll_to_selected |= self.selected_thumb.is_some();
+                                let mut count = self.state.thumbnail_worker_count(capacity);
+                                if ui
+                                    .add_enabled(
+                                        capacity > 1,
+                                        egui::Slider::new(&mut count, 1..=capacity)
+                                            .text(tr(lang, "自訂執行緒數")),
+                                    )
+                                    .changed()
+                                {
+                                    self.state.thumbnail_workers = Some(count);
+                                }
+                                if self.state.thumbnail_workers != previous {
+                                    self.job_queue.set_worker_limit(
+                                        self.state.thumbnail_worker_count(capacity),
+                                    );
                                     self.save_due = Some(Instant::now() + Duration::from_secs(1));
                                 }
-                                if choice.clicked() {
-                                    ui.close_menu();
-                                }
+                            });
+                            if ui.button(tr(lang, "全螢幕  (F11)")).clicked() {
+                                toggle_fullscreen = true;
+                                ui.close_menu();
                             }
                         });
-                        ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
-                            let previous = self.state.thumbnail_workers;
-                            let capacity = self.thumb_worker_capacity;
-                            if ui
-                                .selectable_label(
-                                    previous.is_none(),
-                                    format!("{}  ({capacity})", tr(lang, "自動（全速）")),
-                                )
-                                .clicked()
-                            {
-                                self.state.thumbnail_workers = None;
+                        ui.menu_button(tr(lang, "自動播放"), |ui| {
+                            if ui.button(tr(lang, "播放")).clicked() {
+                                self.start_playback(false);
+                                ui.close_menu();
                             }
-                            let mut count = self.state.thumbnail_worker_count(capacity);
-                            if ui
-                                .add_enabled(
-                                    capacity > 1,
-                                    egui::Slider::new(&mut count, 1..=capacity)
-                                        .text(tr(lang, "自訂執行緒數")),
-                                )
-                                .changed()
-                            {
-                                self.state.thumbnail_workers = Some(count);
+                            if ui.button(tr(lang, "逆向播放")).clicked() {
+                                self.start_playback(true);
+                                ui.close_menu();
                             }
-                            if self.state.thumbnail_workers != previous {
-                                self.job_queue
-                                    .set_worker_limit(self.state.thumbnail_worker_count(capacity));
-                                self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                            if ui.button(tr(lang, "停止")).clicked() {
+                                self.stop_playback();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(tr(lang, "播放設定…")).clicked() {
+                                self.playback_interval_text =
+                                    format!("{}", self.playback_interval.as_secs_f32());
+                                self.playback_settings_open = true;
+                                ui.close_menu();
                             }
                         });
-                        if ui.button(tr(lang, "全螢幕  (F11)")).clicked() {
-                            toggle_fullscreen = true;
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(tr(lang, "自動播放"), |ui| {
-                        if ui.button(tr(lang, "播放")).clicked() {
-                            self.start_playback(false);
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "逆向播放")).clicked() {
-                            self.start_playback(true);
-                            ui.close_menu();
-                        }
-                        if ui.button(tr(lang, "停止")).clicked() {
-                            self.stop_playback();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(tr(lang, "播放設定…")).clicked() {
-                            self.playback_interval_text =
-                                format!("{}", self.playback_interval.as_secs_f32());
-                            self.playback_settings_open = true;
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(tr(lang, "排序"), |ui| {
-                        ui.set_min_width(180.0);
-                        ui.radio_value(&mut self.sort.key, SortKey::Name, tr(lang, "依檔名"));
-                        ui.radio_value(&mut self.sort.key, SortKey::Type, tr(lang, "依類型"));
-                        ui.radio_value(
-                            &mut self.sort.key,
-                            SortKey::Modified,
-                            tr(lang, "依修改日期"),
-                        );
-                        ui.radio_value(&mut self.sort.key, SortKey::Size, tr(lang, "依檔案大小"));
-                        ui.separator();
-                        ui.radio_value(&mut self.sort.asc, true, tr(lang, "遞增"));
-                        ui.radio_value(&mut self.sort.asc, false, tr(lang, "遞減"));
-                    });
-                    ui.menu_button(tr(lang, "語言"), |ui| {
-                        ui.set_min_width(140.0);
-                        let names = lang.language_names();
-                        ui.radio_value(
-                            &mut self.state.language,
-                            Language::TraditionalChinese,
-                            names[0],
-                        );
-                        ui.radio_value(
-                            &mut self.state.language,
-                            Language::SimplifiedChinese,
-                            names[1],
-                        );
-                        ui.radio_value(&mut self.state.language, Language::English, names[2]);
-                        ui.radio_value(&mut self.state.language, Language::Japanese, names[3]);
-                    });
-                    ui.menu_button(tr(lang, "說明"), |ui| {
-                        if ui.button(tr(lang, "關於 RY MangaReader")).clicked() {
-                            self.about_open = true;
-                            ui.close_menu();
-                        }
-                    });
-                    if self.state.continuous_reading && self.book.is_some() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(tr(lang, "直向連續捲動"));
+                        ui.menu_button(tr(lang, "排序"), |ui| {
+                            ui.set_min_width(180.0);
+                            ui.radio_value(&mut self.sort.key, SortKey::Name, tr(lang, "依檔名"));
+                            ui.radio_value(&mut self.sort.key, SortKey::Type, tr(lang, "依類型"));
+                            ui.radio_value(
+                                &mut self.sort.key,
+                                SortKey::Modified,
+                                tr(lang, "依修改日期"),
+                            );
+                            ui.radio_value(
+                                &mut self.sort.key,
+                                SortKey::Size,
+                                tr(lang, "依檔案大小"),
+                            );
+                            ui.separator();
+                            ui.radio_value(&mut self.sort.asc, true, tr(lang, "遞增"));
+                            ui.radio_value(&mut self.sort.asc, false, tr(lang, "遞減"));
                         });
-                    }
+                        ui.menu_button(tr(lang, "語言"), |ui| {
+                            ui.set_min_width(140.0);
+                            let names = lang.language_names();
+                            ui.radio_value(
+                                &mut self.state.language,
+                                Language::TraditionalChinese,
+                                names[0],
+                            );
+                            ui.radio_value(
+                                &mut self.state.language,
+                                Language::SimplifiedChinese,
+                                names[1],
+                            );
+                            ui.radio_value(&mut self.state.language, Language::English, names[2]);
+                            ui.radio_value(&mut self.state.language, Language::Japanese, names[3]);
+                        });
+                        ui.menu_button(tr(lang, "說明"), |ui| {
+                            if ui.button(tr(lang, "關於 RY MangaReader")).clicked() {
+                                self.about_open = true;
+                                ui.close_menu();
+                            }
+                        });
+                        if self.state.continuous_reading && self.book.is_some() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(tr(lang, "直向連續捲動"));
+                                },
+                            );
+                        }
+                    });
                 });
-            });
             if language_before_menu != self.state.language {
                 self.state.save();
             }
@@ -8335,11 +8368,7 @@ impl eframe::App for App {
                             .fill(theme::SURFACE_CONTROL)
                             .stroke(egui::Stroke::new(1.0, theme::BORDER_CONTROL))
                             .rounding(egui::Rounding::same(10.0));
-                            if ui
-                                .add(pill)
-                                .on_hover_text(tr(lang, "跳到頁面…"))
-                                .clicked()
-                            {
+                            if ui.add(pill).on_hover_text(tr(lang, "跳到頁面…")).clicked() {
                                 self.open_page_jump();
                             }
                         }
@@ -8491,11 +8520,8 @@ impl eframe::App for App {
                             ui.disable();
                         }
                         ui.label(
-                            egui::RichText::new(tr(
-                                self.state.language,
-                                "每張圖片切換間隔（秒）",
-                            ))
-                            .color(theme::TEXT_SECONDARY),
+                            egui::RichText::new(tr(self.state.language, "每張圖片切換間隔（秒）"))
+                                .color(theme::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
                         ui.add(
