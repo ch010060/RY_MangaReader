@@ -6798,6 +6798,8 @@ impl App {
                     let edit_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .frame(false)
+                            // `desired_width` excludes the text edit's own margins.
+                            .margin(egui::Margin::symmetric(0.0, 2.0))
                             .id(search_id)
                             .hint_text(tr(self.state.language, "搜尋檔案…"))
                             .desired_width(edit_width)
