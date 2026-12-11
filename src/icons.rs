@@ -18,6 +18,31 @@ pub(crate) enum ControlIcon {
     SortDesc,
 }
 
+pub(crate) fn control_has_keyboard_focus(ctx: &egui::Context) -> bool {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+        return false;
+    };
+    let previous_pass = ctx.cumulative_pass_nr().saturating_sub(1);
+    ctx.data(|data| {
+        data.get_temp::<u64>(focused.with("owns-activation-keys"))
+            .is_some_and(|pass| pass >= previous_pass)
+    })
+}
+
+pub(crate) fn show_control_keyboard_focus(ui: &egui::Ui, response: &egui::Response, rounding: f32) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(response.id.with("owns-activation-keys"), pass);
+    });
+    if response.has_focus() && ui.is_rect_visible(response.rect) {
+        ui.painter().rect_stroke(
+            response.rect.shrink(1.0),
+            rounding,
+            egui::Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+        );
+    }
+}
+
 pub(crate) fn icon_button(
     ui: &mut egui::Ui,
     icon: ControlIcon,
@@ -49,6 +74,7 @@ pub(crate) fn icon_button(
         };
         paint_control_icon(painter, rect.shrink2(egui::vec2(5.0, 3.0)), icon, color);
     }
+    show_control_keyboard_focus(ui, &response, theme::ROUNDING_CONTROL);
     if tooltip.is_empty() {
         response
     } else {
@@ -103,6 +129,7 @@ pub(crate) fn mode_chip(
         );
         painter.galley(pos, galley, fg);
     }
+    show_control_keyboard_focus(ui, &response, theme::ROUNDING_CONTROL);
     if tooltip.is_empty() {
         response
     } else {
@@ -413,6 +440,43 @@ pub(crate) fn paint_entry_icon(p: &egui::Painter, rect: egui::Rect, kind: EntryK
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_mode_chip_owns_space_and_enter() {
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            let ctx = egui::Context::default();
+            let mut chip_id = None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chip_id = Some(mode_chip(ui, "Fit", true, "Change fit").id);
+                });
+            });
+            let id = chip_id.unwrap();
+            assert!(!control_has_keyboard_focus(&ctx));
+            ctx.memory_mut(|memory| memory.request_focus(id));
+
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                assert!(ctx.input(|input| input.key_pressed(key)));
+                assert!(control_has_keyboard_focus(ctx));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(mode_chip(ui, "Fit", true, "Change fit").clicked());
+                });
+            });
+
+            ctx.memory_mut(|memory| memory.surrender_focus(id));
+            assert!(!control_has_keyboard_focus(&ctx));
+        }
+    }
 
     #[test]
     fn vector_controls_and_entry_icons_paint_cleanly() {

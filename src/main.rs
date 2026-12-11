@@ -6175,6 +6175,86 @@ impl App {
         }
     }
 
+    fn thumbnail_breadcrumbs(
+        ui: &mut egui::Ui,
+        crumbs: &[(String, PathBuf)],
+        full_path: &str,
+        actions: &mut Vec<UiAction>,
+    ) {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let width = ui.available_width();
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let separator =
+            ui.painter()
+                .layout_no_wrap("›".to_owned(), font.clone(), theme::TEXT_MUTED);
+        let ellipsis = ui
+            .painter()
+            .layout_no_wrap("…".to_owned(), font, theme::TEXT_MUTED);
+        let separator_width = separator.size().x.ceil() + 2.0 * ui.spacing().item_spacing.x;
+        let ellipsis_width = ellipsis.size().x.ceil();
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let count = crumbs.len();
+        let max_visible = if width < 260.0 { 2 } else { 4 };
+        let collapsed = count > max_visible;
+        let mut indices: Vec<Option<usize>> = if collapsed {
+            let tail_start = count + 1 - max_visible;
+            [Some(0), None]
+                .into_iter()
+                .chain((tail_start..count).map(Some))
+                .collect()
+        } else {
+            (0..count).map(Some).collect()
+        };
+        let mut buttons_left = count.min(max_visible);
+        let mut button_budget = width - separator_width * (indices.len() - 1) as f32;
+        if collapsed {
+            button_budget -= ellipsis_width;
+        }
+        if button_budget < (padding + ellipsis_width) * buttons_left as f32 {
+            indices = vec![Some(count - 1)];
+            buttons_left = 1;
+            button_budget = width;
+        }
+
+        for (position, index) in indices.into_iter().enumerate() {
+            if position > 0 {
+                ui.label(separator.clone());
+            }
+            let Some(index) = index else {
+                ui.label(ellipsis.clone()).on_hover_text(full_path);
+                continue;
+            };
+            let (label, target) = &crumbs[index];
+            let is_current = index == count - 1;
+            let button =
+                egui::Button::new(egui::RichText::new(label).size(12.5).color(if is_current {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_SECONDARY
+                }))
+                .truncate()
+                .fill(if is_current {
+                    theme::SURFACE_CONTROL
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::NONE)
+                .rounding(egui::Rounding::same(4.0));
+            let max_width = (button_budget / buttons_left as f32).floor();
+            let response = ui
+                .allocate_ui_with_layout(egui::vec2(max_width, 22.0), *ui.layout(), |ui| {
+                    ui.add(button)
+                })
+                .inner
+                .on_hover_text(full_path);
+            button_budget -= response.rect.width();
+            buttons_left -= 1;
+            if !is_current && response.clicked() {
+                actions.push(UiAction::Browse(target.clone()));
+            }
+        }
+    }
+
     fn thumbs_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -6196,86 +6276,41 @@ impl App {
             .inner_margin(egui::Margin::symmetric(10.0, 5.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let slider_reserve = 190.0;
-                    let crumb_budget = (ui.available_width() - slider_reserve).max(80.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(crumb_budget, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            let max_visible = if crumb_budget < 260.0 { 2 } else { 4 };
-                            let total = crumbs.len();
-                            let collapsed = total > max_visible;
-                            let tail_start = if collapsed {
-                                total.saturating_sub(max_visible - 1)
-                            } else {
-                                0
-                            };
-
-                            let show_indices: Vec<Option<usize>> = if collapsed {
-                                let mut list = vec![Some(0), None];
-                                for i in tail_start..total {
-                                    list.push(Some(i));
-                                }
-                                list
-                            } else {
-                                (0..total).map(Some).collect()
-                            };
-
-                            for (pos, item) in show_indices.iter().enumerate() {
-                                if pos > 0 {
-                                    ui.label(
-                                        egui::RichText::new("›").small().color(theme::TEXT_MUTED),
-                                    );
-                                }
-                                match *item {
-                                    None => {
-                                        ui.label(
-                                            egui::RichText::new("…")
-                                                .small()
-                                                .color(theme::TEXT_MUTED),
-                                        )
-                                        .on_hover_text(&full_dir_text);
-                                    }
-                                    Some(i) => {
-                                        let (label, target) = &crumbs[i];
-                                        let is_last = i + 1 == total;
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(label).size(12.5).color(
-                                                if is_last {
-                                                    theme::TEXT_PRIMARY
-                                                } else {
-                                                    theme::TEXT_SECONDARY
-                                                },
-                                            ),
-                                        )
-                                        .fill(if is_last {
-                                            theme::SURFACE_CONTROL
-                                        } else {
-                                            egui::Color32::TRANSPARENT
-                                        })
-                                        .stroke(egui::Stroke::NONE)
-                                        .rounding(egui::Rounding::same(4.0));
-                                        let resp = ui.add(btn).on_hover_text(&full_dir_text);
-                                        if !is_last && resp.clicked() {
-                                            actions.push(UiAction::Browse(target.clone()));
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                    let width = ui.available_width();
+                    let spacing = ui.spacing().item_spacing.x;
+                    let slider_width = (width * 0.5).clamp(40.0, 96.0).min(width);
+                    let slider_label_text = tr(self.state.language, "縮圖大小");
+                    let slider_label = ui.painter().layout_no_wrap(
+                        slider_label_text.to_owned(),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        theme::TEXT_SECONDARY,
                     );
+                    let label_width = slider_label.size().x.ceil() + spacing;
+                    let mut crumb_budget = (width - slider_width - spacing).max(0.0);
+                    let show_label = crumb_budget - label_width >= 90.0;
+                    if show_label {
+                        crumb_budget -= label_width;
+                    }
+                    if !crumbs.is_empty() && crumb_budget >= 32.0 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(crumb_budget, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(crumb_budget);
+                                Self::thumbnail_breadcrumbs(ui, &crumbs, &full_dir_text, actions);
+                            },
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().slider_width = 96.0;
+                        ui.spacing_mut().slider_width = slider_width;
                         ui.add(
                             egui::Slider::new(&mut self.thumb_size, 100.0..=240.0)
                                 .show_value(false),
-                        );
-                        ui.label(
-                            egui::RichText::new(tr(self.state.language, "縮圖大小"))
-                                .small()
-                                .color(theme::TEXT_SECONDARY),
-                        );
+                        )
+                        .on_hover_text(slider_label_text);
+                        if show_label {
+                            ui.label(slider_label);
+                        }
                     });
                 });
             });
@@ -7223,14 +7258,18 @@ impl eframe::App for App {
         let typing_in_text = ctx.memory(|m| {
             m.has_focus(egui::Id::new(SEARCH_BOX_ID)) || m.has_focus(egui::Id::new(INTERVAL_BOX_ID))
         });
+        // Leave activation keys with focused controls, including when Tab moves focus this frame.
+        let control_owns_activation = icons::control_has_keyboard_focus(ctx)
+            || ctx.input(|input| input.key_pressed(egui::Key::Tab));
+        let settings_was_open = self.about_open || self.playback_settings_open;
         let preview_was_open = self.quick_preview.is_open();
         let preview_entry = self.selected_thumb.and_then(|index| {
             self.entries.get(index).filter(|entry| {
                 entry.kind == EntryKind::Image
                     && browsing
                     && !typing_in_text
-                    && !self.about_open
-                    && !self.playback_settings_open
+                    && !control_owns_activation
+                    && !settings_was_open
             })
         });
         let preview_shortcut = ctx.input_mut(|input| {
@@ -7277,18 +7316,28 @@ impl eframe::App for App {
         if !can_jump_to_page {
             self.page_jump = None;
         } else if self.page_jump.is_none()
+            && !settings_was_open
             && !typing_in_text
             && ctx.input_mut(|i| i.consume_shortcut(&page_jump::SHORTCUT))
         {
             self.open_page_jump();
         }
         let jump_open = self.page_jump.is_some();
-        let overlay_blocks_input = jump_open || preview_blocks_input;
-        if jump_open {
+        let foreground_blocks_input = jump_open || preview_blocks_input;
+        let mut overlay_blocks_input = foreground_blocks_input || settings_was_open;
+        if jump_open || settings_was_open {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = egui::Vec2::ZERO;
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             });
+        }
+        if settings_was_open
+            && !foreground_blocks_input
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.about_open = false;
+            self.playback_settings_open = false;
+            self.playback_error = None;
         }
         let key = |k: egui::Key| {
             !overlay_blocks_input
@@ -7348,15 +7397,9 @@ impl eframe::App for App {
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
 
-        if key(egui::Key::Escape)
-            && (!browsing || ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape)))
+        if key(egui::Key::Escape) && ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape))
         {
-            if self.playback_settings_open {
-                self.playback_settings_open = false;
-                self.playback_error = None;
-            } else if self.about_open {
-                self.about_open = false;
-            } else if self.fullscreen {
+            if self.fullscreen {
                 toggle_fullscreen = true;
             } else if self.book.is_some() || self.video_player.is_some() || self.loading.is_some() {
                 close_requested = true;
@@ -7417,7 +7460,7 @@ impl eframe::App for App {
                 self.selected_thumb = sel;
                 self.scroll_to_selected = true;
             }
-            if key(egui::Key::Enter) {
+            if !control_owns_activation && key(egui::Key::Enter) {
                 if let Some(e) = self.selected_thumb.and_then(|i| self.entries.get(i)) {
                     open_selected = Some(e.path.clone());
                 }
@@ -7434,10 +7477,9 @@ impl eframe::App for App {
                     self.notice = Some((format!("影片資訊：{text}"), Instant::now()));
                 }
             }
-            if key(egui::Key::Space) {
+            if !control_owns_activation && key(egui::Key::Space) {
                 self.toggle_video_playback();
-                // 把這次空白鍵「吃掉」：剛點過的按鈕（已取得焦點）不會再被空白鍵多按一次，
-                // 否則會變成「暫停→又繼續」而看起來完全沒反應。
+                // 全域捷徑已處理空白鍵，不再交給其餘控制項。
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
             }
             let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -7477,7 +7519,7 @@ impl eframe::App for App {
         } else if self.book.is_some() {
             let vertical_page_keys = continuous_before && !typing_in_text;
             if plain_key(egui::Key::ArrowRight)
-                || key(egui::Key::Space)
+                || (!control_owns_activation && key(egui::Key::Space))
                 || (vertical_page_keys && plain_key(egui::Key::ArrowDown))
             {
                 self.go_next(ctx, true);
@@ -8104,6 +8146,7 @@ impl eframe::App for App {
                 self.state.save();
             }
 
+            overlay_blocks_input |= self.about_open || self.playback_settings_open;
             if self.about_open {
                 // 統計數字最多每秒更新一次，避免每一幀都掃描快取目錄。
                 let stale = self
@@ -8127,7 +8170,7 @@ impl eframe::App for App {
                     format_cache_size(bytes),
                     self.thumbnail_disk_cache.directory.display().to_string(),
                 );
-                if !overlay_blocks_input {
+                if !foreground_blocks_input {
                     theme::paint_modal_backdrop(ctx, "about-backdrop");
                 }
                 let mut still_open = self.about_open;
@@ -8143,7 +8186,7 @@ impl eframe::App for App {
                     .frame(theme::modal_window_frame(ctx))
                     .fade_in(false)
                     .show(ctx, |ui| {
-                        if overlay_blocks_input {
+                        if foreground_blocks_input {
                             ui.disable();
                         }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -8368,7 +8411,9 @@ impl eframe::App for App {
                             .fill(theme::SURFACE_CONTROL)
                             .stroke(egui::Stroke::new(1.0, theme::BORDER_CONTROL))
                             .rounding(egui::Rounding::same(10.0));
-                            if ui.add(pill).on_hover_text(tr(lang, "跳到頁面…")).clicked() {
+                            let pill = ui.add(pill).on_hover_text(tr(lang, "跳到頁面…"));
+                            icons::show_control_keyboard_focus(ui, &pill, 10.0);
+                            if pill.clicked() {
                                 self.open_page_jump();
                             }
                         }
@@ -8494,15 +8539,7 @@ impl eframe::App for App {
                 });
 
             if self.playback_settings_open {
-                if !overlay_blocks_input
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    self.playback_settings_open = false;
-                    self.playback_error = None;
-                }
-            }
-            if self.playback_settings_open {
-                if !overlay_blocks_input {
+                if !foreground_blocks_input {
                     theme::paint_modal_backdrop(ctx, "playback-settings-backdrop");
                 }
                 egui::Window::new(tr(self.state.language, "自動播放設定"))
@@ -8516,7 +8553,7 @@ impl eframe::App for App {
                     .frame(theme::modal_window_frame(ctx))
                     .fade_in(false)
                     .show(ctx, |ui| {
-                        if overlay_blocks_input {
+                        if foreground_blocks_input {
                             ui.disable();
                         }
                         ui.label(
@@ -8736,6 +8773,9 @@ impl eframe::App for App {
         }
 
         // ── 中央顯示區 ──
+        if settings_was_open != (self.about_open || self.playback_settings_open) {
+            ctx.request_repaint();
+        }
         let has_book = self.book.is_some();
         let continuous = self.state.continuous_reading && has_book;
         let mut nav: Option<Nav> = None;
