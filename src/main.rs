@@ -3844,6 +3844,11 @@ impl State {
         self.show_file_info.unwrap_or(true)
     }
 
+    fn clear_book_progress(&mut self, path: &str) {
+        self.pos.remove(path);
+        self.continuous_positions.remove(path);
+    }
+
     fn clear_reading_history(&mut self) {
         self.pos.clear();
         self.continuous_positions.clear();
@@ -4163,6 +4168,23 @@ mod zoom_tests {
         for line in text.lines() {
             assert!(saved.lines().any(|written| written == line), "{line}");
         }
+    }
+
+    #[test]
+    fn restarting_a_tracked_work_clears_both_bookmark_formats() {
+        let path = "/books/sample.cbz";
+        let other_path = "/books/other.cbz";
+        let mut state = State::from_text(
+            "56\t/books/sample.cbz\ncontinuous_position\t56\t56\t0.42\t/books/sample.cbz\ncontinuous_position\t3\t3\t0.5\t/books/other.cbz\n",
+        );
+        assert_eq!(state.pos.get(path), Some(&56));
+        assert_eq!(state.continuous_positions[path].active, 56);
+
+        state.clear_book_progress(path);
+
+        assert!(!state.pos.contains_key(path));
+        assert!(!state.continuous_positions.contains_key(path));
+        assert_eq!(state.continuous_positions[other_path].active, 3);
     }
 
     #[test]
@@ -5165,7 +5187,7 @@ impl App {
             _ => None,
         };
         if action != FinishAction::None && (source.is_some() || skipped_entries > 0) {
-            self.state.pos.remove(&key);
+            self.state.clear_book_progress(&key);
         }
         let nav_start = self.nav_start.take();
         let saved_continuous = self.state.continuous_positions.get(&key).copied();
@@ -5329,7 +5351,9 @@ impl App {
             Some(p) => p.to_string_lossy().to_string(),
             None => return,
         };
-        if self.state.continuous_reading {
+        if self.reading_round.is_tracking() {
+            self.state.clear_book_progress(&key);
+        } else if self.state.continuous_reading {
             self.state.continuous_positions.insert(
                 key.clone(),
                 continuous_reader::Bookmark {
@@ -5340,11 +5364,7 @@ impl App {
             self.state.pos.remove(&key);
         } else {
             self.state.continuous_positions.remove(&key);
-            if self.reading_round.is_tracking() {
-                self.state.pos.remove(&key);
-            } else {
-                self.state.pos.insert(key, self.page);
-            }
+            self.state.pos.insert(key, self.page);
         }
         self.saved_page = self.page;
         // 停止翻頁約 1 秒後才真的寫檔（結束程式時會立刻寫）

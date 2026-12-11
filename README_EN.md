@@ -131,6 +131,7 @@ Open an image, comic archive, or PDF and choose **View → Reading Mode → Cont
 
 - The **Pages** sidebar defaults to **Thumbnails** and can switch to **List**. Click an entry to jump to that page. If the sidebar is hidden, choose **View → Show Sidebar**.
 - When opening at a specific page or resuming a book, the sidebar highlights that page and brings it into view. The highlight follows as you scroll or turn pages. Resuming also restores the position within the page.
+- With **Mark as read** or **Move to Trash** enabled, eligible books reopen at the first page so the reader can track whether you finish them in the current session.
 - The midpoint of the visible reading area divides the left-click zones, even when partway down a tall image.
 - Press `↑` or `←` for the previous page, or `↓`, `→`, or Space for the next page. Use `PageUp` / `PageDown` to jump 10 pages and `Home` / `End` to go to the first or last page.
 
