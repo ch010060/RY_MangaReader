@@ -214,6 +214,54 @@ pub(crate) fn apply_page_scrollbar_style(ui: &mut egui::Ui) -> Arc<egui::Style> 
     previous
 }
 
+pub(crate) fn paint_toast(ctx: &egui::Context, message: &str, alpha: f32, fullscreen: bool) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.01 || message.is_empty() {
+        return;
+    }
+    let y_offset = if fullscreen { -24.0 } else { -46.0 };
+    egui::Area::new(egui::Id::new("ry-toast-notice"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_offset))
+        .interactable(false)
+        .movable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let bg = egui::Color32::from_rgba_unmultiplied(
+                SURFACE_CHROME.r(),
+                SURFACE_CHROME.g(),
+                SURFACE_CHROME.b(),
+                (238.0 * alpha) as u8,
+            );
+            let border = egui::Color32::from_rgba_unmultiplied(
+                ACCENT.r(),
+                ACCENT.g(),
+                ACCENT.b(),
+                (140.0 * alpha) as u8,
+            );
+            let fg = egui::Color32::from_rgba_unmultiplied(
+                TEXT_PRIMARY.r(),
+                TEXT_PRIMARY.g(),
+                TEXT_PRIMARY.b(),
+                (255.0 * alpha) as u8,
+            );
+            egui::Frame::none()
+                .fill(bg)
+                .stroke(egui::Stroke::new(1.0, border))
+                .rounding(egui::Rounding::same(16.0))
+                .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 4.0),
+                    blur: 14.0,
+                    spread: 0.0,
+                    color: egui::Color32::from_black_alpha((120.0 * alpha) as u8),
+                })
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(message).size(12.5).color(fg));
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
