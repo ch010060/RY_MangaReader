@@ -19,6 +19,7 @@ use std::time::SystemTime;
 #[derive(Clone)]
 pub(super) struct Index {
     archive: Arc<Archive>,
+    pub(super) small_blocks: bool,
     pub(super) skipped: usize,
     size: u64,
     modified: Option<SystemTime>,
@@ -75,9 +76,24 @@ pub(super) fn list(path: &Path, cancel: &AtomicBool) -> Result<Option<(Vec<Item>
     if items.is_empty() {
         return Err("這個壓縮檔裡沒有支援的圖片".into());
     }
+    // COPY needs no dictionary. LZMA2 property 24 represents 16 MiB.
+    // Mixed filters and unknown methods use the full dictionary budget.
+    use sevenz_rust2::EncoderMethod;
+    let small_blocks = archive
+        .blocks
+        .iter()
+        .all(|block| match block.coders.as_slice() {
+            [coder] => match coder.encoder_method_id() {
+                EncoderMethod::ID_COPY => true,
+                EncoderMethod::ID_LZMA2 => matches!(coder.properties(), [0..=24]),
+                _ => false,
+            },
+            _ => false,
+        });
     Ok(Some((
         items,
         Index {
+            small_blocks,
             archive: Arc::new(archive),
             skipped,
             size: meta.len(),

@@ -33,6 +33,7 @@ mod page_overview;
 mod page_scrub;
 mod quick_preview;
 mod rar_backend;
+mod reader_budget;
 mod reader_layout;
 mod reader_tools;
 mod reading_preferences;
@@ -40,6 +41,7 @@ mod seven_backend;
 mod stream_archive;
 mod theme;
 mod work_completion;
+mod work_gate;
 mod zip_reader;
 
 use image_display::{AutoTone, Resampler, Resampling, Rotation};
@@ -60,7 +62,7 @@ const PDF_MAX_PAGES: usize = 20_000;
 /// 超過這個邊長的圖片會先縮小再上傳到 GPU（避免超出貼圖上限）
 const MAX_TEXTURE_SIDE: u32 = 4096;
 /// 目前頁面前後各保留幾頁的貼圖快取
-const CACHE_RADIUS: usize = 3;
+const CACHE_RADIUS: usize = reader_budget::MAX_PAGE_WORKERS;
 /// 頁面貼圖的記憶體預算（位元組）。超過時從離目前頁面最遠的開始丟，避免一堆大圖 / 大型動畫把記憶體吃光
 const MAX_CACHE_BYTES: usize = 768 << 20;
 /// 依此限制背景預載量，畫面上看得到的縮圖仍全部排入佇列。
@@ -79,8 +81,6 @@ const THUMB_CACHE_MAGIC: &[u8; 8] = b"RYTHMB02";
 const THUMB_CACHE_HEADER_BYTES: u64 = 16;
 const THUMB_CACHE_MAX_FILE_BYTES: u64 =
     THUMB_CACHE_HEADER_BYTES + (THUMB_GEN_SIDE as u64 * THUMB_GEN_SIDE as u64 * 4);
-/// 限制同時解碼數，避免多張高解析度頁面同時解碼造成記憶體尖峰。
-const PAGE_DECODE_WORKERS: usize = 2;
 /// 安全上限：避免惡意或損毀的壓縮檔 / 圖片耗盡記憶體或硬碟
 const MAX_ENTRY_BYTES: u64 = 256 << 20; // 單一圖片檔（壓縮檔內解壓縮後）最多 256 MiB
 const MAX_EXTRACT_TOTAL: u64 = 4 << 30; // 一個 RAR / 7z 的總解壓資料量最多 4 GiB
@@ -633,6 +633,7 @@ enum PageSource {
 }
 
 struct PageJob {
+    foreground: bool,
     gen: u64,
     index: usize,
     request: u64,
@@ -705,9 +706,41 @@ fn render_pdf_page(
     ))
 }
 
+#[cfg(test)]
 fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
-    match source {
-        PageSource::PdfPage { pdf, index } => {
+    load_wanted_page(source, &work_gate::Gate::default(), true, &|| true).unwrap()
+}
+
+// Only small, single-frame JPEGs and PNGs get the higher concurrency limit.
+// Unknown dimensions, expensive formats and animated images stay conservative.
+fn large_page(bytes: &[u8]) -> bool {
+    use image::{ImageDecoder, ImageFormat};
+    if bytes.len() >= 8 << 20 {
+        return true;
+    }
+    let header = &bytes[..bytes.len().min(65536)];
+    let Ok(format @ (ImageFormat::Jpeg | ImageFormat::Png)) = image::guess_format(header) else {
+        return true;
+    };
+    std::panic::catch_unwind(|| {
+        let Ok(decoder) = limited_decoder(header, format) else {
+            return true;
+        };
+        let (w, h) = decoder.dimensions();
+        w > MAX_TEXTURE_SIDE || h > MAX_TEXTURE_SIDE || u64::from(w) * u64::from(h) > 8_000_000
+    })
+    .unwrap_or(true)
+}
+
+fn load_wanted_page(
+    source: PageSource,
+    decoders: &work_gate::Gate,
+    foreground: bool,
+    wanted: &dyn Fn() -> bool,
+) -> Option<Result<DecodedPage, String>> {
+    if let PageSource::PdfPage { pdf, index } = source {
+        let _permit = decoders.enter(2, foreground, wanted)?;
+        return Some(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_pdf_page(&pdf, index, MAX_TEXTURE_SIDE)
             }))
@@ -718,31 +751,45 @@ fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
                 preview_only: false,
                 uncropped_size: None,
                 original_size: None,
-            })
-        }
-        other => {
-            let (bytes, modified) = load_page_bytes(other)?;
-            let mut page = safe_decode_page(&bytes)?;
-            page.file_info.bytes = Some(bytes.len() as u64);
-            page.file_info.modified = modified;
-            Ok(page)
-        }
+            }),
+        );
     }
+    let result = match source {
+        PageSource::Stream(page) => page
+            .read_prioritized(foreground, wanted)?
+            .map(|v| (v, None)),
+        other => load_page_bytes(other),
+    };
+    let (bytes, modified) = match result {
+        Ok(pair) => pair,
+        Err(e) => return Some(Err(e)),
+    };
+    let _permit = decoders.enter(
+        reader_budget::decode_workers(large_page(&bytes)),
+        foreground,
+        wanted,
+    )?;
+    Some(safe_decode_page(&bytes).map(|mut page| {
+        page.file_info.bytes = Some(bytes.len() as u64);
+        page.file_info.modified = modified;
+        page
+    }))
 }
 
-fn paged_work(first: usize, last: usize, waiting: bool) -> std::ops::Range<usize> {
+fn paged_work(first: usize, last: usize, waiting: bool, workers: usize) -> std::ops::Range<usize> {
     if waiting {
         first..last + 1
     } else {
-        first.saturating_sub(1)..last + 3
+        first.saturating_sub(1)..last + workers.max(3)
     }
 }
 
 #[test]
 fn busy_spreads_skip_queued_neighbors_then_reenable_prefetch() {
-    assert_eq!(paged_work(39, 40, true), 39..41);
-    assert_eq!(paged_work(39, 40, false), 38..43);
-    assert_eq!(paged_work(0, 0, false), 0..3);
+    assert_eq!(paged_work(39, 40, false, 6), 38..46);
+    assert_eq!(paged_work(39, 40, true, 6), 39..41);
+    assert_eq!(paged_work(39, 40, false, 2), 38..43);
+    assert_eq!(paged_work(0, 0, false, 2), 0..3);
 }
 
 fn spawn_page_workers(
@@ -751,9 +798,13 @@ fn spawn_page_workers(
     page_work: Arc<Mutex<std::ops::Range<usize>>>,
 ) -> (Sender<PageJob>, Receiver<PageResult>) {
     let (job_tx, job_rx) = mpsc::channel::<PageJob>();
-    let (res_tx, res_rx) = mpsc::channel::<PageResult>();
+    let (res_tx, res_rx) = mpsc::sync_channel::<PageResult>(2);
     let job_rx = Arc::new(Mutex::new(job_rx));
-    for _ in 0..PAGE_DECODE_WORKERS {
+    let readers = Arc::new(work_gate::Gate::default());
+    let decoders = Arc::new(work_gate::Gate::default());
+    for _ in 0..reader_budget::MAX_PAGE_WORKERS {
+        let readers = readers.clone();
+        let decoders = decoders.clone();
         let job_rx = job_rx.clone();
         let res_tx = res_tx.clone();
         let ctx = ctx.clone();
@@ -773,17 +824,24 @@ fn spawn_page_workers(
             if job.gen != gen.load(SeqCst) {
                 continue; // 已經換書了
             }
-            let wanted = page_work.lock().unwrap().contains(&job.index);
+            let wanted =
+                || job.gen == gen.load(SeqCst) && page_work.lock().unwrap().contains(&job.index);
             // Acknowledge skipped requests so a quick jump back can load them again.
-            let page = wanted.then(|| {
-                load_page_frames(job.source).map(|mut page| {
-                    if job.trim_margins {
-                        reader_tools::trim_white_margins(&mut page);
-                    }
-                    job.tone.apply(&mut page.frames);
-                    page
-                })
-            });
+            let page = readers
+                .enter(reader_budget::page_workers(), job.foreground, &wanted)
+                .and_then(|_slot| {
+                    load_wanted_page(job.source, &decoders, job.foreground, &wanted)
+                        .filter(|_| wanted())
+                        .map(|result| {
+                            result.map(|mut page| {
+                                if job.trim_margins {
+                                    reader_tools::trim_white_margins(&mut page);
+                                }
+                                job.tone.apply(&mut page.frames);
+                                page
+                            })
+                        })
+                });
             let sent = res_tx.send(PageResult {
                 gen: job.gen,
                 index: job.index,
@@ -5750,7 +5808,7 @@ impl App {
     }
 
     /// 要求載入某一頁：讀檔與解碼都在背景執行緒進行
-    fn request_page(&mut self, i: usize) {
+    fn request_page(&mut self, i: usize, foreground: bool) {
         if self.cache.contains_key(&i) {
             return;
         }
@@ -5762,6 +5820,7 @@ impl App {
             Some(b) => match b.page_source(i, self.book_path.as_deref()) {
                 Ok(source) => {
                     let job = PageJob {
+                        foreground,
                         gen,
                         index: i,
                         request,
@@ -5818,13 +5877,15 @@ impl App {
                     &self.spread_starts,
                 );
             }
+        } else {
+            self.spread_layout.cancel_scan();
         }
         self.current_pages()
     }
 
-    fn awaiting_spread_pixels(&self, pages: &[usize]) -> bool {
-        self.spread
-            && pages
+    fn awaiting_visible_pages(&self, pages: &[usize]) -> bool {
+        (self.spread && self.spread_layout.waiting_for(self.page))
+            || pages
                 .iter()
                 .any(|p| matches!(self.cache.get(p), None | Some(Slot::Pending(_))))
     }
@@ -5835,11 +5896,16 @@ impl App {
             if let (Some(&first), Some(&last)) = (pages.first(), pages.last()) {
                 // Limit pending work to the new spread until its pixels are
                 // ready. Workers can then skip superseded jobs in the FIFO.
-                let waiting = self.awaiting_spread_pixels(&pages);
-                *self.page_work.lock().unwrap() = paged_work(first, last, waiting);
+                let waiting = self.awaiting_visible_pages(&pages);
+                // Avoid a deep speculative queue for animations and large textures.
+                let large = pages.iter().any(|i| {
+                    matches!(self.cache.get(i), Some(Slot::Ready(p)) if p.bytes >= 32 << 20 || p.frames.len() > 1)
+                });
+                let workers = reader_budget::decode_workers(large);
+                *self.page_work.lock().unwrap() = paged_work(first, last, waiting, workers);
             }
             for &page in &pages {
-                self.request_page(page);
+                self.request_page(page, true);
             }
             // A header probe can be inconclusive. Keep a jump's exact target
             // until its preceding candidate has actually been decoded.
@@ -7943,19 +8009,20 @@ impl eframe::App for App {
         let trim_before = self.trim_margins;
         // ── 準備目前要顯示的頁面 ──
         let vis = self.visible_pages(ctx);
-        // 預先讀取後面 2 頁與前面 1 頁（背景解碼），翻頁時就不用等。
+        // 依工作執行緒預算預讀後面 2 至 5 頁與前面 1 頁（背景解碼），翻頁時就不用等。
         // 快取用量已經偏高（超過預算的 60%）時不預先讀取，避免「剛丟掉又重新解碼」來回打轉。
         if !continuous_before {
             if let (Some(&first), Some(&last)) = (vis.first(), vis.last()) {
-                if !self.awaiting_spread_pixels(&vis)
+                if !self.awaiting_visible_pages(&vis)
                     && self.cache_bytes() < MAX_CACHE_BYTES / 5 * 3
                 {
                     let len = self.book_len();
-                    for i in (last + 1)..(last + 3).min(len) {
-                        self.request_page(i);
+                    let end = self.page_work.lock().unwrap().end.min(len);
+                    for i in (last + 1)..end {
+                        self.request_page(i, false);
                     }
                     if first > 0 {
-                        self.request_page(first - 1);
+                        self.request_page(first - 1, false);
                     }
                 }
             }

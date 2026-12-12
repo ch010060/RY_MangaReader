@@ -442,6 +442,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
+        // macOS TMPDIR commonly starts with /var, itself a symlink. This test
+        // needs an initially eligible work before changing its contents.
+        #[cfg(target_os = "macos")]
+        let work = work.canonicalize().unwrap();
         let page = work.join("page.png");
         fs::write(&page, b"fixture").unwrap();
         let original = WorkSnapshot::capture(&work, EntryKind::Folder, true).unwrap();

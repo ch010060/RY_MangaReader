@@ -11,9 +11,23 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
 
-type Probes = mpsc::Receiver<Vec<(usize, Option<bool>)>>;
+type Source = (usize, Result<PageSource, String>);
+type Probes = Vec<(usize, Option<bool>)>;
+
+struct Scan {
+    target: usize,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Probes>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SpreadLayout {
@@ -27,7 +41,7 @@ pub(crate) struct SpreadLayout {
     wide: BTreeSet<usize>,
     unknown: BTreeSet<usize>,
     failed_probes: BTreeSet<usize>,
-    scan: Option<Probes>,
+    scan: Option<Scan>,
     lifetime: Arc<()>,
     waiting: Option<usize>,
 }
@@ -178,6 +192,12 @@ impl SpreadLayout {
         self.waiting == Some(page)
     }
 
+    pub(super) fn cancel_scan(&self) {
+        if let Some(scan) = &self.scan {
+            scan.cancel.store(true, Relaxed);
+        }
+    }
+
     // Background lookahead only reads short headers, never entire images.
     // It is kept separate from a jump so a slow early file cannot block a seek.
     pub(super) fn prefetch(&mut self, ctx: &egui::Context, book: &Book, path: Option<&Path>) {
@@ -206,10 +226,11 @@ impl SpreadLayout {
                 if lifetime.strong_count() == 0 {
                     return;
                 }
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(source, true)))
-                        .ok()
-                        .flatten();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe(source, true, &|| true)
+                }))
+                .ok()
+                .flatten();
                 if let Some(wide) = result {
                     batch.push((i, wide));
                 }
@@ -255,9 +276,12 @@ impl SpreadLayout {
         manual: &BTreeSet<usize>,
     ) {
         self.waiting = None;
-        if let Some(rx) = &self.scan {
-            match rx.try_recv() {
-                Ok(results) => {
+        if let Some(scan) = &self.scan {
+            if scan.target != page {
+                self.cancel_scan();
+            }
+            match scan.rx.try_recv() {
+                Ok(results) if !scan.cancel.load(Relaxed) => {
                     self.scan = None;
                     for (i, wide) in results {
                         if self.unknown.contains(&i) {
@@ -271,11 +295,12 @@ impl SpreadLayout {
                         }
                     }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.scan = None,
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => self.scan = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if self.alone(page, cover) {
+            self.cancel_scan();
             return;
         }
         let floor = self.floor(page, cover, manual);
@@ -286,6 +311,7 @@ impl SpreadLayout {
             .filter(|i| !self.failed_probes.contains(i))
             .peekable();
         if missing.peek().is_none() {
+            self.cancel_scan();
             return;
         }
         self.waiting = Some(page);
@@ -297,25 +323,17 @@ impl SpreadLayout {
             .map(|&i| (i, book.page_source(i, path)))
             .collect();
         let (tx, rx) = mpsc::channel();
-        self.scan = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan = Some(Scan {
+            target: page,
+            cancel: cancel.clone(),
+            rx,
+        });
         let ctx = ctx.clone();
-        let lifetime = Arc::downgrade(&self.lifetime);
         std::thread::spawn(move || {
-            let mut results = Vec::new();
-            for (i, source) in sources {
-                if lifetime.strong_count() == 0 {
-                    return; // The book was closed or resorted.
-                }
-                let wide = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    probe(source.ok()?, false)
-                }))
-                .ok()
-                .flatten();
-                results.push((i, wide));
-                if wide == Some(true) {
-                    break;
-                }
-            }
+            // Acknowledge cancellation before starting the next batch. Repeated
+            // seeks cannot accumulate threads waiting on the same solid block.
+            let results = scan_sources(sources, &cancel);
             if tx.send(results).is_ok() {
                 ctx.request_repaint();
             }
@@ -323,7 +341,96 @@ impl SpreadLayout {
     }
 }
 
-fn probe(source: PageSource, short: bool) -> Option<bool> {
+fn scan_sources(sources: Vec<Source>, cancel: &AtomicBool) -> Probes {
+    // Bad RAR entries fall back to individual reads, so a single failure
+    // doesn't discard the good pages or bypass normal archive error handling.
+    if let Ok(Some(results)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rar_probes(&sources, cancel)
+    })) {
+        return results;
+    }
+    let parallel = sources.len() > 1
+        && sources.iter().all(
+            |(_, source)| matches!(source, Ok(PageSource::Stream(page)) if page.parallel_probe()),
+        );
+    let jobs = Mutex::new(sources.into_iter());
+    let boundary = AtomicBool::new(false);
+    let run = || {
+        let mut results = Vec::new();
+        while !cancel.load(Relaxed) && !boundary.load(Relaxed) {
+            let Some((i, source)) = jobs.lock().unwrap().next() else {
+                break;
+            };
+            let wide = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                probe(source.ok()?, false, &|| !cancel.load(Relaxed))
+            }))
+            .ok()
+            .flatten();
+            results.push((i, wide));
+            if wide == Some(true) {
+                // Finish any already claimed page closer to the jump target.
+                boundary.store(true, Relaxed);
+            }
+        }
+        results
+    };
+    if !parallel {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        let other = scope.spawn(run);
+        let mut results = run();
+        results.extend(other.join().unwrap());
+        results
+    })
+}
+
+fn rar_probes(sources: &[Source], cancel: &AtomicBool) -> Option<Probes> {
+    let (_, Ok(PageSource::Stream(first))) = sources.first()? else {
+        return None;
+    };
+    first.rar_entry()?;
+    first
+        .with_source(|path| {
+            let mut results = Vec::new();
+            // Limit overshoot if a landscape page lies just before the target.
+            // A sorted physical batch need not have contiguous or ordered page IDs.
+            for chunk in sources.chunks(32) {
+                let mut entries: Vec<_> = chunk
+                    .iter()
+                    .map(|(i, source)| {
+                        let Ok(PageSource::Stream(page)) = source else {
+                            return None;
+                        };
+                        let (ordinal, size) = page.rar_entry()?;
+                        Some((ordinal, *i, size))
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or("RAR 已變更")?;
+                entries.sort_unstable();
+                let groups: Vec<_> = entries.iter().map(|entry| entry.0).collect();
+                let mut expected = entries.into_iter();
+                let mut boundary = false;
+                super::rar_backend::decode_groups(path, &groups, cancel, &mut |ordinal, bytes| {
+                    let (index, page, size) = expected.next().ok_or("RAR 已變更")?;
+                    if ordinal != index || bytes.len() as u64 != size {
+                        return Err("RAR 已變更".into());
+                    }
+                    let wide = display_dimensions(&bytes, size).map(|(w, h)| w > h);
+                    results.push((page, wide));
+                    boundary |= wide == Some(true);
+                    Ok(())
+                })?;
+                if boundary {
+                    break;
+                }
+            }
+            Ok(results)
+        })
+        .ok()
+}
+
+fn probe(source: PageSource, short: bool, wanted: &dyn Fn() -> bool) -> Option<bool> {
     let limit = if short { 4096 } else { super::MAX_ENTRY_BYTES };
     match source {
         PageSource::File { path, .. } => {
@@ -338,7 +445,7 @@ fn probe(source: PageSource, short: bool) -> Option<bool> {
             landscape_header(entry.take(limit), size)
         }
         PageSource::Stream(page) => {
-            let bytes = page.read().ok()?;
+            let bytes = page.read_while(wanted)?.ok()?;
             let (w, h) = display_dimensions(&bytes, bytes.len() as u64)?;
             Some(w > h)
         }
@@ -614,7 +721,7 @@ mod tests {
         let book = crate::zip_reader::open(&path, None).unwrap();
         for index in [1, 0] {
             let page = book.page_source(index, None).unwrap();
-            assert_eq!(probe(page, false), Some(index == 1));
+            assert_eq!(probe(page, false, &|| true), Some(index == 1));
         }
     }
 
@@ -635,7 +742,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut view = SpreadLayout::new(2, &[]);
         view.record(1, false);
-        view.scan = Some(rx);
+        view.scan = Some(Scan {
+            target: 1,
+            cancel: Arc::default(),
+            rx,
+        });
         tx.send(vec![(0, None)]).unwrap();
         view.resolve(
             &egui::Context::default(),
@@ -650,6 +761,55 @@ mod tests {
         assert!(view.scan.is_none());
         view.record(0, true);
         assert_eq!(view.pages(1, 2, false, &BTreeSet::new()), [1]);
+    }
+
+    #[test]
+    fn rar_probes_map_sparse_physical_entries_to_logical_pages() {
+        // RAR5 -m0 -s- with a 1x2 2.bmp, note.txt, and a 2x1 1.bmp.
+        let hex = "526172211a070100c1df5f560301040099502398170202be0004be00a4830232c15a4180000105322e626d7042\
+                   4d3e00000000000000360000002800000001000000020000000100180000000000080000000000000000000000\
+                   00000000000000000000000000000000dff7c16b1a02028a00048a00a48302f12efe7f800001086e6f74652e74\
+                   78746e6f7420612070616765268c1575170202be0004be00a483021c399e1580000105312e626d70424d3e0000\
+                   000000000036000000280000000200000001000000010018000000000008000000000000000000000000000000\
+                   0000000000000000000000001d77565103050400";
+        let bytes: Vec<_> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.cbr");
+        std::fs::write(&path, bytes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let book = crate::open_archive(&path, crate::ArcKind::Rar, None, &cancel).unwrap();
+        let jobs = [0, 1].map(|i| (i, book.page_source(i, None)));
+        let mut results = rar_probes(&jobs, &cancel).unwrap();
+        results.sort_unstable();
+        assert_eq!(results, [(0, Some(true)), (1, Some(false))]);
+        cancel.store(true, Relaxed);
+        assert!(scan_sources(Vec::from(jobs), &cancel).is_empty());
+        assert!(book.can_finish_previous_work(&path, true));
+    }
+
+    #[test]
+    fn jumping_again_cancels_stale_scan_without_recording_failures() {
+        let ctx = egui::Context::default();
+        let mut view = SpreadLayout::new(6, &[]);
+        let book = Book::Folder { files: vec![] };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        view.scan = Some(Scan {
+            target: 5,
+            cancel: cancel.clone(),
+            rx,
+        });
+        view.resolve(&ctx, &book, None, 0, true, &BTreeSet::new());
+        assert!(cancel.load(Relaxed));
+        assert!(!view.waiting_for(5));
+        tx.send(vec![(4, None), (3, Some(true))]).unwrap();
+        view.resolve(&ctx, &book, None, 0, true, &BTreeSet::new());
+        assert!(view.scan.is_none());
+        assert!(view.failed_probes.is_empty());
+        assert!(!view.is_known(3));
     }
 
     #[test]

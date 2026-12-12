@@ -25,7 +25,7 @@ RY MangaReader supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (
 - Thumbnail disk cache: `%LOCALAPPDATA%\RY_MangaReader\thumbnail_cache`
   - Maximum size: 3 GB.
   - Can be cleared from **File → Delete Thumbnail Cache**.
-- Solid RAR and 7z blocks use temporary storage that is released when the book closes and its readers finish. The full extraction fallback uses a randomly named folder beginning with `RY_MangaReader-` in the system temporary directory.
+- Images from solid RAR and 7z blocks are cached in memory and spill to a temporary file as needed. The cache is released when the book closes and its readers finish. The full extraction fallback uses a randomly named folder beginning with `RY_MangaReader-` in the system temporary directory.
   - These folders are removed when the archive is closed or the application exits.
 
 ## Download and Installation
@@ -179,6 +179,8 @@ Sorting is applied consistently to the left-side file list, thumbnails, and page
 ### Archives
 
 - The reader indexes archives in the background. ZIP/CBZ page loading, thumbnails and spread detection share one index per open book. Single-volume non-solid RAR/CBR and 7z/CB7 archives normally load pages on demand without extracting the whole book to disk.
+- On Windows and macOS the reader adjusts decoding concurrency to CPU capacity, available memory and image size. Visible pages take priority over nearby pages. Double-page jumps batch orientation checks in non-solid RAR archives and can process independent 7z blocks in parallel.
+- The memory cache for solid blocks adapts to installed and available memory, up to 1 GiB. When memory is low the reader can use temporary disk storage directly.
 - For solid compression, reading starts at the beginning of the requested block. Pages appear as they become available. Jumping or resuming near the end of a block can take longer. Double-page mode may also need to check the orientation of earlier pages.
 - RAR and 7z archives have a 4 GiB limit on total uncompressed data. Each archive is limited to 256 MiB per image, 20,000 images and 50,000 entries.
 - RAR / 7z thumbnails use the first image in the archive's internal order. This may differ from the first image after sorting.

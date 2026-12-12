@@ -28,15 +28,17 @@ fn main() {
     }
 }
 
-/// macOS：Finder 開檔事件與 Image I/O 縮圖。
+/// macOS：Finder 開檔事件、記憶體估算與 Image I/O 縮圖。
 fn compile_macos_helpers() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
     println!("cargo:rerun-if-changed=src/macos_open.m");
+    println!("cargo:rerun-if-changed=src/macos_memory.m");
     println!("cargo:rerun-if-changed=src/jpeg_thumb/thumbnail.m");
     cc::Build::new()
         .file("src/macos_open.m")
+        .file("src/macos_memory.m")
         .file("src/jpeg_thumb/thumbnail.m")
         .flag("-fobjc-arc")
         .compile("ry_macos_helpers");
