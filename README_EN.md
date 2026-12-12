@@ -133,9 +133,11 @@ Video volume is retained when switching between videos and is remembered after r
 
 - In double-page mode, landscape pages appear alone. Pairing resumes on the next page. To correct a misaligned spread, press Tab in fullscreen and right-click a thumbnail to **Group from this page**. **Reset page grouping** clears manual adjustments for the book.
 - When a page or spread overflows the reading area in paged mode, drag with the left mouse button to pan. Both mouse buttons stop turning pages while the image overflows. Arrow keys still turn pages. Middle-click to toggle the magnifier, which changes sides near the edges.
+- When turning pages quickly in double-page mode, the reader remembers turns while it checks the pairing and prioritizes loading the spread you stop on. Jumping to a page or switching books cancels pending turns.
+- The reader checks page orientation in the background and saves a local index for recent books to speed up jumps and resume reading. Changes in file metadata or page order invalidate the index. Clearing reading history removes it.
 - **View → Trim white margins** is off by default. It removes near-white borders from static pages while retaining a small margin. Animations and source files remain unchanged.
 - Choose defaults while browsing thumbnails. Changes made during reading are saved per book path, including paged or continuous mode, spreads, page order, cover, zoom and trimming. Images in one folder share settings. **View → Reset reading settings for this book** restores defaults and clears manual grouping. Clearing reading history also removes per-book settings.
-- When the reader moves a completed book to the Recycle Bin or Trash, it removes its settings, grouping adjustments and progress only after the OS confirms success. A failed move or a read mark preserves the settings and manual grouping.
+- When the reader moves a completed book to the Recycle Bin or Trash, it removes its settings, grouping adjustments, orientation index and progress only after the OS confirms success. A failed move or a read mark preserves the settings and manual grouping.
 - Reading progress, the last browsed folder, double-page mode, cover display, spread order, mouse page buttons, zoom, and sorting preferences are saved.
 
 ## Continuous Reading

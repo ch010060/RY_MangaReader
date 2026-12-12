@@ -199,6 +199,7 @@ impl App {
     }
 
     pub(crate) fn seek_page(&mut self, page: usize) {
+        self.spread_layout.cancel_turns();
         self.page = page;
         if self.continuous_reading {
             self.continuous.seek_to(page);
@@ -251,7 +252,7 @@ impl App {
                 .layout
                 .visible(viewport.min.y, viewport.max.y);
             let load_range = visible.start.saturating_sub(1)..(visible.end + 2).min(count);
-            *self.continuous_work.lock().unwrap() = Some(load_range.clone());
+            *self.page_work.lock().unwrap() = load_range.clone();
             self.cache.retain(|page, _| load_range.contains(page));
             // Queue the tracked page first, then the other visible pages, then neighbors.
             let pending = self
