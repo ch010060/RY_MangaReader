@@ -25,7 +25,7 @@ RY MangaReader supports folders, ZIP/CBZ, RAR/CBR, and 7z/CB7 archives. FFmpeg (
 - Thumbnail disk cache: `%LOCALAPPDATA%\RY_MangaReader\thumbnail_cache`
   - Maximum size: 3 GB.
   - Can be cleared from **File → Delete Thumbnail Cache**.
-- Temporary files used when extracting RAR / 7z archives are stored in randomly named folders under `%TEMP%`, with names beginning with `RY_MangaReader-`.
+- Solid RAR and 7z blocks use temporary storage that is released when the book closes and its readers finish. The full extraction fallback uses a randomly named folder beginning with `RY_MangaReader-` in the system temporary directory.
   - These folders are removed when the archive is closed or the application exits.
 
 ## Download and Installation
@@ -178,6 +178,9 @@ Sorting is applied consistently to the left-side file list, thumbnails, and page
 
 ### Archives
 
+- The reader indexes archives in the background. ZIP/CBZ page loading, thumbnails and spread detection share one index per open book. Single-volume non-solid RAR/CBR and 7z/CB7 archives normally load pages on demand without extracting the whole book to disk.
+- For solid compression, reading starts at the beginning of the requested block. Pages appear as they become available. Jumping or resuming near the end of a block can take longer. Double-page mode may also need to check the orientation of earlier pages.
+- RAR and 7z archives have a 4 GiB limit on total uncompressed data. Each archive is limited to 256 MiB per image, 20,000 images and 50,000 entries.
 - RAR / 7z thumbnails use the first image in the archive's internal order. This may differ from the first image after sorting.
 - Thumbnail generation may take longer for large archives or when large non-image files appear before the first image.
 - Password-protected archives, split archives, LZH, and CAB are not currently supported.
