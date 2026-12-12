@@ -5132,7 +5132,7 @@ impl App {
             }
         }
         self.book = None;
-        self.restore_reading(None, 0);
+        self.restore_reading(None);
         self.spread_layout = Default::default();
         self.book_path = None;
         self.media_file_info = FileInfo::default();
@@ -5229,6 +5229,7 @@ impl App {
                     .collect();
                 sort_entries(&mut self.folder_media, self.sort);
                 self.page = pos;
+                self.restore_grouping(&dir);
                 self.spread_layout =
                     reader_layout::SpreadLayout::new(self.book_len(), &self.folder_media);
                 self.reset_pages();
@@ -5406,7 +5407,7 @@ impl App {
             self.state.clear_book_progress(&key);
         }
         let nav_start = self.nav_start.take();
-        self.restore_reading(Some(&effective), len);
+        self.restore_reading(Some((&effective, &book)));
         let saved_continuous = self.state.continuous_positions.get(&key).copied();
         let bookmark = if self.continuous_reading && nav_start.is_none() && start.is_none() {
             saved_continuous
@@ -7435,7 +7436,6 @@ impl eframe::App for App {
         let preferences_before = (self.reading_preferences(), self.sort);
         let resampling_before = self.state.resampling;
         let tone_before = self.state.auto_tone;
-        let trim_before = self.trim_margins;
         let browsing = self.book.is_none() && self.video_player.is_none() && self.loading.is_none();
         let continuous_before = self.continuous_reading && self.book.is_some();
 
@@ -7783,6 +7783,10 @@ impl eframe::App for App {
             }
         }
 
+        // Keyboard navigation can switch books and restore different settings.
+        // Prepare the destination once using its own layout and margins.
+        let continuous_before = self.continuous_reading && self.book.is_some();
+        let trim_before = self.trim_margins;
         // ── 準備目前要顯示的頁面 ──
         self.view_page.store(self.page, SeqCst);
         let vis = self.visible_pages(ctx);
