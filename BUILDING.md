@@ -45,6 +45,21 @@ cargo clean -p ffmpeg-sys-the-third      # 不清掉可能沿用舊的連結結�
 
 **可重現性**：發行時保存 vcpkg 的 commit（`git -C C:\vcpkg-ffmpeg7 rev-parse HEAD`）、overlay port 與修補檔，`tools\make-ffmpeg-source-bundle.ps1` 會一併打包。
 
+### D3D11VA
+
+Windows 使用現有 FFmpeg 的 D3D11VA 和預設 DXGI 顯示卡，不需要安裝 CUDA Toolkit 或額外打包 NVIDIA DLL。對一般範圍的 4:2:0 影片，H.264 支援 8 位元，HEVC 和 VP9 支援 8 或 10 位元。全範圍色彩和其他格式沿用軟解。裝置或解碼器無法初始化時會改用軟解。播放中硬解失敗時，播放器會嘗試從前一個關鍵畫格追到原播放位置。
+
+可用下列 PowerShell 指令檢查實際解碼格式，關閉播放器後查看記錄。若要對照軟解，啟動前另設 `$env:RY_DISABLE_D3D11VA = '1'`。結束測試後移除這兩個環境變數。
+
+```powershell
+$env:RY_VIDEO_DIAGNOSTICS = '1'
+Start-Process .\dist\windows\RY_MangaReader.exe -ArgumentList '"C:\test\video.mkv"' -RedirectStandardError .\video.log -Wait
+Get-Content .\video.log -TotalCount 10
+Remove-Item Env:RY_VIDEO_DIAGNOSTICS, Env:RY_DISABLE_D3D11VA -ErrorAction SilentlyContinue
+```
+
+`decoder=D3D11` 表示實際收到硬解畫格，`pixels=NV12` 或 `P010LE` 是從 GPU 讀回的格式。可在工作管理員對照該程序的 Video Decode 使用率。`present_ms` 是播放器送往介面的時間戳記，無法證明每一幀都已顯示在螢幕上。
+
 ## macOS（arm64，靜態 FFmpeg 7.1.5）
 
 需求：Xcode Command Line Tools（`xcode-select --install`）、Rust（rustup），以及：

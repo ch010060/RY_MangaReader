@@ -214,6 +214,7 @@ This software is a standalone, offline application. All operations are performed
 ### FFmpeg and SDL2
 
 - Windows x64 uses FFmpeg 7.1.5 with static linking.
+- Windows uses D3D11VA for compatible H.264, HEVC and VP9 streams. Full-range video and unsupported formats use software decoding. If hardware decoding fails, the player retries in software at the current position. [Diagnostics and software override](BUILDING.md#d3d11va)
 - FFmpeg is built under the LGPL 2.1-or-later license, with GPL, nonfree, and version3 components disabled.
 - SDL2 is built using the bundled configuration provided by `egui-video`.
 - Windows builds use the vcpkg `x64-windows-static-md` triplet and an FFmpeg overlay port.
