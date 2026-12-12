@@ -341,20 +341,23 @@ impl SpreadLayout {
     }
 }
 
+const RAR_BATCH: usize = 32;
+
 fn scan_sources(sources: Vec<Source>, cancel: &AtomicBool) -> Probes {
-    // Bad RAR entries fall back to individual reads, so a single failure
-    // doesn't discard the good pages or bypass normal archive error handling.
-    if let Ok(Some(results)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rar_probes(&sources, cancel)
-    })) {
-        return results;
-    }
+    // A batch opens one UnRAR cursor. Keep two batches in flight only
+    // when the reader budget also leaves two slots for visible pages.
+    let parallel_rar = sources.len() > RAR_BATCH
+        && super::reader_budget::page_workers() >= 4
+        && sources.iter().all(|(_, source)| {
+            matches!(source, Ok(PageSource::Stream(page)) if page.rar_entry().is_some_and(|(_, size)| size <= 8 << 20))
+        });
     // Keep runs from a solid block together. Otherwise two probe threads
     // normally wait for adjacent pages from the very same producer.
     let mut batches: Vec<Vec<Source>> = Vec::new();
     let mut previous = None;
-    for job in sources {
+    for (position, job) in sources.into_iter().enumerate() {
         let group = match &job.1 {
+            _ if parallel_rar => Some(position / RAR_BATCH),
             Ok(PageSource::Stream(page)) => page.parallel_group(),
             _ => None,
         };
@@ -373,6 +376,16 @@ fn scan_sources(sources: Vec<Source>, cancel: &AtomicBool) -> Probes {
             let Some(batch) = jobs.lock().unwrap().next() else {
                 break;
             };
+            // Invalid RAR entries fall back to individual reads.
+            if let Ok(Some(probes)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rar_probes(&batch, cancel)
+            })) {
+                if probes.iter().any(|(_, wide)| *wide == Some(true)) {
+                    boundary.store(true, Relaxed);
+                }
+                results.extend(probes);
+                continue;
+            }
             // A later block can find a landscape first. Finish the nearer
             // run already claimed, but never ignore cancellation by a new jump.
             for (i, source) in batch {
@@ -414,7 +427,7 @@ fn rar_probes(sources: &[Source], cancel: &AtomicBool) -> Option<Probes> {
             let mut results = Vec::new();
             // Limit overshoot if a landscape page lies just before the target.
             // A sorted physical batch need not have contiguous or ordered page IDs.
-            for chunk in sources.chunks(32) {
+            for chunk in sources.chunks(RAR_BATCH) {
                 let mut entries: Vec<_> = chunk
                     .iter()
                     .map(|(i, source)| {
