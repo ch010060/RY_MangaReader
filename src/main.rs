@@ -7622,9 +7622,8 @@ impl eframe::App for App {
             let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let seek_ok = !overlay_blocks_input && !ctrl_down && !typing_in_text;
             // 繪製 4K 影片時，短按的按下與放開事件可能在同一幀送達。
-            let seek_active = |k| {
-                seek_ok && ctx.input(|i| i.key_down(k) || (cfg!(windows) && i.key_pressed(k)))
-            };
+            let seek_active =
+                |k| seek_ok && ctx.input(|i| i.key_down(k) || (cfg!(windows) && i.key_pressed(k)));
             let left_down = seek_active(egui::Key::ArrowLeft);
             let right_down = seek_active(egui::Key::ArrowRight);
             let seek_key = if left_down {
@@ -7648,11 +7647,7 @@ impl eframe::App for App {
                     });
                     // Windows 解碼暫停預覽時，按鍵放開事件可能等到下一次重繪才送達。
                     // 第一次連發留出緩衝，持續按住仍維持原本的間隔。
-                    let delay = if cfg!(windows) && pressed {
-                        250
-                    } else {
-                        110
-                    };
+                    let delay = if cfg!(windows) && pressed { 250 } else { 110 };
                     self.video_seek_repeat = Some((seek_key, now + Duration::from_millis(delay)));
                 }
                 if let Some((_, due)) = self.video_seek_repeat.filter(|(key, _)| *key == seek_key) {
