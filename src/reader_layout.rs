@@ -181,7 +181,8 @@ impl SpreadLayout {
     // Background lookahead only reads short headers, never entire images.
     // It is kept separate from a jump so a slow early file cannot block a seek.
     pub(super) fn prefetch(&mut self, ctx: &egui::Context, book: &Book, path: Option<&Path>) {
-        if self.warm_started {
+        // A speculative header pass must not inflate an entire archive.
+        if self.warm_started || matches!(book, Book::Stream { .. }) {
             return;
         }
         self.warm_started = true;
@@ -200,17 +201,15 @@ impl SpreadLayout {
         let ctx = ctx.clone();
         let lifetime = Arc::downgrade(&self.lifetime);
         std::thread::spawn(move || {
-            let mut zip = None;
             let mut batch = Vec::new();
             for (i, source) in sources {
                 if lifetime.strong_count() == 0 {
                     return;
                 }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    probe(source, &mut zip, true)
-                }))
-                .ok()
-                .flatten();
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(source, true)))
+                        .ok()
+                        .flatten();
                 if let Some(wide) = result {
                     batch.push((i, wide));
                 }
@@ -302,14 +301,13 @@ impl SpreadLayout {
         let ctx = ctx.clone();
         let lifetime = Arc::downgrade(&self.lifetime);
         std::thread::spawn(move || {
-            let mut zip = None;
             let mut results = Vec::new();
             for (i, source) in sources {
                 if lifetime.strong_count() == 0 {
                     return; // The book was closed or resorted.
                 }
                 let wide = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    probe(source.ok()?, &mut zip, false)
+                    probe(source.ok()?, false)
                 }))
                 .ok()
                 .flatten();
@@ -325,7 +323,7 @@ impl SpreadLayout {
     }
 }
 
-fn probe(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>, short: bool) -> Option<bool> {
+fn probe(source: PageSource, short: bool) -> Option<bool> {
     let limit = if short { 4096 } else { super::MAX_ENTRY_BYTES };
     match source {
         PageSource::File { path, .. } => {
@@ -333,13 +331,16 @@ fn probe(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>, short: boo
             let size = file.metadata().ok()?.len();
             landscape_header(file.take(limit), size)
         }
-        PageSource::ZipEntry { path, index } => {
-            if zip.is_none() {
-                *zip = Some(zip::ZipArchive::new(File::open(path).ok()?).ok()?);
-            }
-            let entry = zip.as_mut()?.by_index(index).ok()?;
+        PageSource::ZipEntry { archive, index } => {
+            let mut reader = archive.upgrade()?.reader();
+            let entry = reader.by_index(index).ok()?;
             let size = entry.size();
             landscape_header(entry.take(limit), size)
+        }
+        PageSource::Stream(page) => {
+            let bytes = page.read().ok()?;
+            let (w, h) = display_dimensions(&bytes, bytes.len() as u64)?;
+            Some(w > h)
         }
         PageSource::PdfPage { pdf, index } => {
             let (w, h) = pdf.pages().get(index)?.render_dimensions();
@@ -610,13 +611,10 @@ mod tests {
             zip.write_all(data.get_ref()).unwrap();
         }
         zip.finish().unwrap();
-        let mut handle = None;
+        let book = crate::zip_reader::open(&path, None).unwrap();
         for index in [1, 0] {
-            let page = PageSource::ZipEntry {
-                path: path.clone(),
-                index,
-            };
-            assert_eq!(probe(page, &mut handle, false), Some(index == 1));
+            let page = book.page_source(index, None).unwrap();
+            assert_eq!(probe(page, false), Some(index == 1));
         }
     }
 

@@ -327,12 +327,15 @@ impl Source {
         }
         if session.kind == EntryKind::Archive {
             let kind = detect_archive(&session.path)?;
-            if kind != ArcKind::Zip {
-                return Some(Self::Solid(
-                    kind,
-                    solid_order(&session.path, kind, &session.cancelled)?,
+            if kind == ArcKind::Zip {
+                return Some(Self::Paged(
+                    crate::zip_reader::open(&session.path, Some(&session.cancelled)).ok()?,
                 ));
             }
+            return Some(Self::Solid(
+                kind,
+                solid_order(&session.path, kind, &session.cancelled)?,
+            ));
         }
         let (book, _, _) = Book::open(&session.path, session.sort).ok()?;
         Some(Self::Paged(book))
