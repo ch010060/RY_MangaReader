@@ -81,7 +81,7 @@ struct Shared {
 
 struct Solid {
     queue: mpsc::Sender<()>,
-    file: Mutex<File>,
+    file: Mutex<Option<File>>,
     state: Mutex<Progress>,
     changed: Condvar,
 }
@@ -90,8 +90,16 @@ struct Solid {
 struct Progress {
     started: HashSet<usize>,
     pending: Vec<Demand>,
-    ready: HashMap<usize, (u64, usize)>,
+    ready: HashMap<usize, Location>,
+    resident: Vec<usize>,
+    used: usize,
     errors: HashMap<usize, String>,
+}
+
+#[derive(Clone)]
+enum Location {
+    Memory(Arc<Vec<u8>>),
+    Disk(u64, usize),
 }
 
 struct Demand {
@@ -177,7 +185,7 @@ fn build(source: Source, backend: Backend, mut items: Vec<Item>) -> Result<Book,
     let solid = if groups.values().any(|g| g.len() > 1) {
         Some(Solid {
             queue,
-            file: Mutex::new(tempfile::tempfile().map_err(|e| format!("無法建立暫存檔：{e}"))?),
+            file: Mutex::new(None),
             state: Mutex::default(),
             changed: Condvar::new(),
         })
@@ -413,19 +421,52 @@ impl Page {
 
 impl Solid {
     fn publish(&self, ordinal: usize, bytes: Vec<u8>) -> Result<(), String> {
-        let offset = {
-            let mut file = self.file.lock().unwrap();
-            let offset = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-            file.write_all(&bytes)
-                .map_err(|e| format!("寫入暫存檔失敗：{e}"))?;
-            offset
+        self.store(ordinal, bytes, reader_budget::cache_bytes())
+    }
+
+    fn append(&self, bytes: &[u8]) -> Result<Location, String> {
+        let mut handle = self.file.lock().unwrap();
+        if handle.is_none() {
+            *handle = Some(tempfile::tempfile().map_err(|e| format!("無法建立暫存檔：{e}"))?);
+        }
+        let file = handle.as_mut().unwrap();
+        let offset = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        file.write_all(bytes)
+            .map_err(|e| format!("寫入暫存檔失敗：{e}"))?;
+        Ok(Location::Disk(offset, bytes.len()))
+    }
+
+    // Keep encoded pages, not pixels. Charge actual allocation capacity.
+    // Overflow goes straight to disk, so reading a long book does not churn
+    // RAM or require a second pass through its solid dictionary.
+    fn store(&self, ordinal: usize, bytes: Vec<u8>, budget: usize) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.used + bytes.capacity() <= budget {
+            state.used += bytes.capacity();
+            state.resident.push(ordinal);
+            state
+                .ready
+                .insert(ordinal, Location::Memory(Arc::new(bytes)));
+            self.changed.notify_all();
+            return Ok(());
+        }
+        // On a budget drop, spill at most one older allocation per new page.
+        // The old location stays readable throughout I/O.
+        let spill = if state.used > budget {
+            state.resident.pop().map(|i| (i, state.ready[&i].clone()))
+        } else {
+            None
         };
-        self.state
-            .lock()
-            .unwrap()
-            .ready
-            .insert(ordinal, (offset, bytes.len()));
+        drop(state);
+        let location = self.append(&bytes)?;
+        self.state.lock().unwrap().ready.insert(ordinal, location);
         self.changed.notify_all();
+        if let Some((i, Location::Memory(old))) = spill {
+            let disk = self.append(&old)?;
+            let mut state = self.state.lock().unwrap();
+            state.ready.insert(i, disk);
+            state.used -= old.capacity();
+        }
         Ok(())
     }
 
@@ -474,9 +515,14 @@ impl Solid {
         Some(reader.source.check().and_then(|()| self.load(location)))
     }
 
-    fn load(&self, (offset, size): (u64, usize)) -> Result<Vec<u8>, String> {
+    fn load(&self, location: Location) -> Result<Vec<u8>, String> {
+        let (offset, size) = match location {
+            Location::Memory(data) => return Ok((*data).clone()),
+            Location::Disk(offset, size) => (offset, size),
+        };
         let mut data = vec![0; size];
-        let mut file = self.file.lock().unwrap();
+        let mut handle = self.file.lock().unwrap();
+        let file = handle.as_mut().ok_or("暫存檔已關閉")?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
         file.read_exact(&mut data).map_err(|e| e.to_string())?;
@@ -510,4 +556,71 @@ fn foreground_blocks_overtake_probes_and_cancelled_waiters_dont_poison_the_book(
     assert_eq!(state.take_next(), Some((2, false)));
     assert!(state.take_next().is_none());
     assert!(!state.started.contains(&4));
+}
+
+#[test]
+fn solid_cache_spills_under_pressure_and_keeps_every_page_readable() {
+    let solid = Solid {
+        queue: mpsc::channel().0,
+        file: Mutex::default(),
+        state: Mutex::default(),
+        changed: Condvar::new(),
+    };
+    solid.store(1, vec![11; 8], 8).unwrap();
+    assert!(solid.file.lock().unwrap().is_none());
+    solid.store(2, vec![22; 8], 8).unwrap();
+    let get = |i| {
+        let location = solid.state.lock().unwrap().ready[&i].clone();
+        solid.load(location).unwrap()
+    };
+    assert_eq!(get(1), vec![11; 8]);
+    assert_eq!(get(2), vec![22; 8]);
+    assert_eq!(solid.state.lock().unwrap().used, 8);
+    solid.store(3, vec![33; 8], 0).unwrap();
+    assert_eq!(solid.state.lock().unwrap().used, 0);
+    assert_eq!(get(1), vec![11; 8]);
+    assert_eq!(get(2), vec![22; 8]);
+    assert_eq!(get(3), vec![33; 8]);
+    assert_eq!(
+        solid
+            .file
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len(),
+        24
+    );
+}
+
+#[test]
+fn stale_solid_wait_withdraws_demand_without_marking_book_failed() {
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let (queue, _rx) = mpsc::channel();
+    let reader = Reader(Arc::new(Shared {
+        source: Source::capture(source.path()).unwrap(),
+        backend: Backend::Rar,
+        groups: HashMap::from([(0, vec![(0, 8), (1, 8)])]),
+        pages: vec![(0, 0), (0, 1)],
+        solid: Some(Solid {
+            queue,
+            file: Mutex::default(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }),
+        cancel: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        seven_gate: Gate::default(),
+    }));
+    let wanted = AtomicBool::new(true);
+    assert!(reader
+        .page(1)
+        .unwrap()
+        .read_prioritized(true, &|| wanted.swap(false, SeqCst))
+        .is_none());
+    let solid = reader.0.solid.as_ref().unwrap();
+    assert!(solid.state.lock().unwrap().pending.is_empty());
+    assert!(reader.healthy());
 }
