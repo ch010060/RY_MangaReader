@@ -93,7 +93,8 @@ When a file is opened, the right side switches to the reading or video playback 
 | Click the left / right mouse button (paged reading) | Previous page / next page by default. Swap under **View → Mouse page buttons**. |
 | Left-click an image (continuous vertical scroll) | Click within the upper half of the reading area for the previous page, or the lower half for the next page. Right-click has no page-turn action. |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
-| `Space` (thumbnail browsing) | Preview the selected image in the current window. Press `Space` again or `Esc` to return to the same selection and scroll position |
+| `Space` (thumbnail browsing) | Preview images, image folders, ZIP/CBZ, RAR/CBR, 7z/CB7 or PDF. Use ← / → to browse pages. Press Space or Esc to return to the same selection and scroll position. Previewing leaves reading progress and completion actions untouched. |
+| `Tab` (fullscreen reading) | Open the page overview at the current page. Select with arrows or Home / End, click or press Enter to jump, or cancel with Tab or Esc. |
 | `Enter` (thumbnail browsing) | Open the selected file |
 | `Home` / `End` (thumbnail browsing) | Select the first / last item |
 | `Backspace` | While viewing an image, archive, or folder: close it and return to thumbnails. While browsing thumbnails: go to the parent folder and select the folder just left |
@@ -130,7 +131,11 @@ Video volume is retained when switching between videos and is remembered after r
 - **View → Show file info** is on by default and remembers your choice. In fullscreen reading, the page number fades after about a second. Turning off file info hides the page number too. Pinning details shows the filename, dimensions and zoom for each page when available. Leaving fullscreen clears the pin.
 - The pointer hides after two seconds of inactivity in fullscreen reading. Move the mouse to show it again.
 
-- Landscape pages (width greater than height) are automatically displayed as single pages.
+- In double-page mode, landscape pages appear alone. Pairing resumes on the next page. To correct a misaligned spread, press Tab in fullscreen and right-click a thumbnail to **Group from this page**. **Reset page grouping** clears manual adjustments for the book.
+- When a page or spread overflows the reading area in paged mode, drag with the left mouse button to pan. Both mouse buttons stop turning pages while the image overflows. Arrow keys still turn pages. Middle-click to toggle the magnifier, which changes sides near the edges.
+- **View → Trim white margins** is off by default. It removes near-white borders from static pages while retaining a small margin. Animations and source files remain unchanged.
+- Choose defaults while browsing thumbnails. Changes made during reading are saved per book path, including paged or continuous mode, spreads, page order, cover, zoom and trimming. Images in one folder share settings. **View → Reset reading settings for this book** restores defaults and clears manual grouping. Clearing reading history also removes per-book settings.
+- When the reader moves a completed book to the Recycle Bin or Trash, it removes its settings, grouping adjustments and progress only after the OS confirms success. A failed move or a read mark preserves the settings and manual grouping.
 - Reading progress, the last browsed folder, double-page mode, cover display, spread order, mouse page buttons, zoom, and sorting preferences are saved.
 
 ## Continuous Reading
