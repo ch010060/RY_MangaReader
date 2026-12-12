@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::continuous_layout::ContinuousLayout;
-use super::continuous_toc::ContinuousToc;
+use super::continuous_toc::{ContinuousToc, TocMode};
 use super::{
     apply_page_scrollbar_style, display_name, localize_message, paint_pages, restore_ui_style,
     theme, tr, App, Nav, Overlay, PagePaintOptions, PaintPage, Playback, Rotation, Slot,
@@ -48,6 +48,8 @@ pub(crate) struct ContinuousReader {
     seek: Option<(usize, f32)>,
     offset: f32,
     pinned: bool,
+    // Preserve a thumbnail click through reflows until the first manual scroll.
+    pinned_center: Option<f32>,
 }
 
 impl ContinuousReader {
@@ -62,6 +64,7 @@ impl ContinuousReader {
             seek: None,
             offset: 0.0,
             pinned: false,
+            pinned_center: None,
         }
     }
 
@@ -76,11 +79,13 @@ impl ContinuousReader {
         self.next_top = top;
         self.offset = 0.0;
         self.pinned = true;
+        self.pinned_center = None;
     }
 
     pub(crate) fn seek_to(&mut self, page: usize) {
         self.seek = Some((page, 0.0));
         self.pinned = true;
+        self.pinned_center = None;
     }
 
     pub(crate) fn has_seek(&self) -> bool {
@@ -132,7 +137,14 @@ impl ContinuousReader {
         height: f32,
         active: usize,
     ) -> Option<f32> {
-        let offset = target.map(|(page, fraction)| self.layout.offset_at(page, fraction));
+        let offset = target.map(|(page, fraction)| {
+            if let Some(center) = self.pinned_center.filter(|_| self.pinned) {
+                // A not-yet-decoded page initially uses an estimated height.
+                self.layout.centered_offset(active, center, height)
+            } else {
+                self.layout.offset_at(page, fraction)
+            }
+        });
         let top = offset.unwrap_or(self.offset);
         let page = self.layout.page_bounds(active);
         if self.pinned && (page.start >= top + height || page.end <= top) {
@@ -179,6 +191,13 @@ fn continuous_click_nav(click: egui::Pos2, viewport: egui::Rect, image: egui::Re
 }
 
 impl App {
+    pub(crate) fn seek_toc_page(&mut self, (page, fraction): (usize, f32)) {
+        self.seek_page(page);
+        if fraction > 0.0 {
+            self.continuous.pinned_center = Some(fraction);
+        }
+    }
+
     pub(crate) fn seek_page(&mut self, page: usize) {
         self.page = page;
         if self.state.continuous_reading {
@@ -300,7 +319,22 @@ impl App {
         self.continuous
             .keep_scroll_input_through_reflow(output.state.offset.y);
         restore_ui_style(ui, previous_style);
-        if before_page != self.page {
+        // The sidebar renders first. Refresh once when the painted viewport changes,
+        // including same-page scrolling and resizing while the book is stationary.
+        let mut repaint = before_page != self.page;
+        if !self.fullscreen && self.show_sidebar && self.state.continuous_toc == TocMode::Thumbnails
+        {
+            let top = self.continuous.offset;
+            let slice = self
+                .continuous
+                .layout
+                .visible_fraction(self.page, top..top + output.inner_rect.height());
+            repaint |= self
+                .continuous
+                .toc
+                .update_viewport(self.rotation, self.page, slice);
+        }
+        if repaint {
             ui.ctx().request_repaint();
         }
         if self.saved_page != self.page || before_top != self.continuous.top {
@@ -420,6 +454,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_focus_survives_decode_but_not_manual_scroll_or_next_jump() {
+        let mut view = ContinuousReader::new(egui::Context::default());
+        view.reset(3, (0, 0.0));
+        view.seek_to(1);
+        view.pinned_center = Some(0.75);
+        let target = view.prepare_layout(100.0, Rotation::default());
+        let top = view.aligned_offset(target, 100.0, 1).unwrap();
+        view.track(top, 100.0, 1000.0, true, 1);
+        view.keep_scroll_input_through_reflow(top);
+        view.record_size(1, egui::vec2(100.0, 400.0));
+        let target = view.prepare_layout(100.0, Rotation::default());
+        let top = view.aligned_offset(target, 100.0, 1).unwrap();
+        assert_eq!(view.layout.position_at(top + 50.0), (1, 0.75));
+        view.track(top, 100.0, 1000.0, true, 1);
+        view.keep_scroll_input_through_reflow(top - 50.0);
+        let target = view.prepare_layout(200.0, Rotation::default());
+        let top = view.aligned_offset(target, 100.0, 1).unwrap();
+        assert_eq!(view.layout.position_at(top), (1, 0.5));
+        view.seek_to(2);
+        let target = view.prepare_layout(200.0, Rotation::default());
+        assert_eq!(
+            view.aligned_offset(target, 100.0, 2),
+            Some(view.layout.page_bounds(2).start)
+        );
+    }
 
     #[test]
     fn continuous_clicks_use_the_visible_reader_half_and_require_a_page_hit() {

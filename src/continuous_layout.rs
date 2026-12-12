@@ -75,6 +75,22 @@ impl ContinuousLayout {
         self.bounds.get(index).cloned().unwrap_or(0.0..0.0)
     }
 
+    /// Visible slice of this page, excluding gaps and neighboring pages.
+    pub(crate) fn visible_fraction(&self, page: usize, viewport: Range<f32>) -> Option<Range<f32>> {
+        let bounds = self.page_bounds(page);
+        let height = bounds.end - bounds.start;
+        let start = viewport.start.max(bounds.start);
+        let end = viewport.end.min(bounds.end);
+        (start < end).then(|| (start - bounds.start) / height..(end - bounds.start) / height)
+    }
+
+    /// Center a thumbnail click without scrolling past either edge of the selected page.
+    pub(crate) fn centered_offset(&self, page: usize, fraction: f32, viewport: f32) -> f32 {
+        let bounds = self.page_bounds(page);
+        let last_top = (bounds.end - viewport).max(bounds.start);
+        (self.offset_at(page, fraction) - viewport * 0.5).clamp(bounds.start, last_top)
+    }
+
     pub(crate) fn visible(&self, top: f32, bottom: f32) -> Range<usize> {
         if top.is_nan() || bottom.is_nan() || top >= bottom {
             return 0..0;
@@ -120,6 +136,26 @@ fn page_fraction(fraction: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::ContinuousLayout;
+
+    #[test]
+    fn thumbnail_slice_and_click_respect_page_boundaries() {
+        let mut layout = ContinuousLayout::default();
+        layout.reset(2);
+        layout.set_aspect(0, 1.0);
+        layout.set_aspect(1, 4.0);
+        layout.reflow(100.0);
+        assert_eq!(layout.visible_fraction(0, 50.0..208.0), Some(0.5..1.0));
+        assert_eq!(layout.visible_fraction(1, 50.0..208.0), Some(0.0..0.25));
+        assert_eq!(layout.visible_fraction(1, 100.0..108.0), None);
+        assert_eq!(layout.centered_offset(0, 0.9, 200.0), 0.0);
+        assert_eq!(layout.centered_offset(1, 0.0, 100.0), 108.0);
+        assert_eq!(layout.centered_offset(1, 1.0, 100.0), 408.0);
+        let top = layout.centered_offset(1, 0.625, 100.0);
+        assert_eq!(
+            layout.visible_fraction(1, top..top + 100.0),
+            Some(0.5..0.75)
+        );
+    }
 
     #[test]
     fn mixed_aspects_and_gaps_match_visible_pages() {

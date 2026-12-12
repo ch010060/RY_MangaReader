@@ -8739,7 +8739,7 @@ impl eframe::App for App {
                                     self.save_due = Some(Instant::now() + Duration::from_secs(1));
                                 }
                                 if let Some(page) = target {
-                                    self.seek_page(page);
+                                    self.seek_toc_page(page);
                                     ctx.request_repaint();
                                 }
                                 return;
