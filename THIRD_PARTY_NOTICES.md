@@ -393,9 +393,11 @@ as declared by their package manifests.
 
 - **egui-video 0.9.0**  MIT
   - License: `vendor/egui-video/LICENSE`
+  - The local playback code reuses worker-local scaling buffers and converts eligible opaque video frames directly to RGBA, with an RGB24 fallback.
 
 - **ffmpeg-the-third 2.0.1+ffmpeg-7.0**  WTFPL
   - License: `vendor/ffmpeg-the-third/LICENSE`
+  - The local scaler reports failed allocations and incomplete frame conversions to its callers.
 
 - **ffmpeg-sys-the-third 2.0.0+ffmpeg-7.0**  WTFPL
   - License: `vendor/ffmpeg-sys-the-third/LICENSE`

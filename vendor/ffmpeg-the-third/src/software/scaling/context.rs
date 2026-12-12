@@ -138,6 +138,11 @@ impl Context {
         unsafe {
             if output.is_empty() {
                 output.alloc(self.output.format, self.output.width, self.output.height);
+                if output.is_empty() {
+                    return Err(Error::Other {
+                        errno: libc::ENOMEM,
+                    });
+                }
             }
         }
 
@@ -149,7 +154,7 @@ impl Context {
         }
 
         unsafe {
-            sws_scale(
+            let rows = sws_scale(
                 self.as_mut_ptr(),
                 (*input.as_ptr()).data.as_ptr() as *const *const _,
                 (*input.as_ptr()).linesize.as_ptr() as *const _,
@@ -158,6 +163,14 @@ impl Context {
                 (*output.as_mut_ptr()).data.as_ptr() as *const *mut _,
                 (*output.as_mut_ptr()).linesize.as_ptr() as *mut _,
             );
+            if rows < 0 {
+                return Err(Error::from(rows));
+            }
+            // This call always supplies the whole frame. A short write would
+            // leave stale rows in a reused destination.
+            if rows as u32 != self.output.height {
+                return Err(Error::InvalidData);
+            }
         }
 
         Ok(())
