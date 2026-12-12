@@ -26,11 +26,19 @@ if ((${#missing[@]})); then
 fi
 [[ "$(uname -m)" == "arm64" ]] || { echo "此腳本只驗證過 Apple Silicon (arm64)" >&2; exit 1; }
 
-# 1. 靜態 FFmpeg（LGPL）；已編好就跳過。要重編請刪掉 .ffmpeg-build/
+# 1. 舊快取可能只有軟體解碼。重建成功且清除舊連結後才建立標記。
+ff_stamp="$FF_PREFIX/.videotoolbox-$FF_VERSION"
+has_videotoolbox() {
+    grep -q '^#define CONFIG_VIDEOTOOLBOX 1$' "$FF_OBJ/config.h" &&
+    grep -q '^#define CONFIG_H264_VIDEOTOOLBOX_HWACCEL 1$' "$FF_OBJ/config_components.h" &&
+    grep -q '^#define CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL 1$' "$FF_OBJ/config_components.h" &&
+    grep -q '^#define CONFIG_VP9_VIDEOTOOLBOX_HWACCEL 1$' "$FF_OBJ/config_components.h"
+}
 ff_rebuilt=0
-if [[ ! -f "$FF_PREFIX/lib/libavcodec.a" ]]; then
-    echo "==> 編譯 FFmpeg $FF_VERSION（靜態、LGPL）"
+if [[ ! -f "$FF_PREFIX/lib/libavcodec.a" || ! -f "$ff_stamp" ]] || ! has_videotoolbox; then
+    echo "==> 編譯 FFmpeg ${FF_VERSION}（靜態、LGPL）"
     ff_rebuilt=1
+    rm -f "$ff_stamp"
     mkdir -p "$FF_WORK"
     unzip -q -o "$FF_ZIP" -d "$FF_WORK"
     # zip 不保留執行權限
@@ -43,8 +51,9 @@ if [[ ! -f "$FF_PREFIX/lib/libavcodec.a" ]]; then
         cd "$FF_OBJ"
         "$FF_SRC/configure" --prefix="$FF_PREFIX" \
             --enable-static --disable-shared --enable-pic \
-            --disable-doc --disable-programs --disable-autodetect --enable-pthreads \
+            --disable-doc --disable-programs --disable-autodetect --enable-pthreads --enable-videotoolbox \
             --disable-postproc --disable-gpl --disable-version3 --disable-nonfree
+        has_videotoolbox || { echo "FFmpeg 缺少 VideoToolbox H.264 / HEVC / VP9 解碼支援" >&2; exit 1; }
         make -j"$(sysctl -n hw.ncpu)"
         make install
     )
@@ -56,7 +65,10 @@ export PKG_CONFIG_PATH="$FF_PREFIX/lib/pkgconfig"
 export FFMPEG_DIR="$FF_PREFIX"
 export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 # cargo 不追蹤 .a 的變動；FFmpeg 重編後不清掉會沿用舊的連結結果
-((ff_rebuilt == 0)) || cargo clean --release -p ffmpeg-sys-the-third
+if ((ff_rebuilt)); then
+    cargo clean --release -p ffmpeg-sys-the-third
+    touch "$ff_stamp"
+fi
 cargo build --release
 
 # 3. 打包 .app（ad-hoc 簽章）
