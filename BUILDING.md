@@ -61,13 +61,25 @@ brew install cmake meson ninja nasm pkgconf
 
 腳本步驟：
 
-1. 將 `release/ffmpeg-7.1.5-source-for-RY_MangaReader.zip` 解壓到 `.ffmpeg-build/`，編譯為靜態 LGPL FFmpeg（Apple Silicon 約 1 分鐘）。已編譯過會跳過；要重編請刪除 `.ffmpeg-build/`。
+1. 將 `release/ffmpeg-7.1.5-source-for-RY_MangaReader.zip` 解壓到 `.ffmpeg-build/`，編譯為靜態 LGPL FFmpeg。舊版軟解快取會自動重建一次，之後會重用已啟用 VideoToolbox 的版本。
 2. 以 `PKG_CONFIG_PATH`、`FFMPEG_DIR`、`CMAKE_POLICY_VERSION_MINIMUM=3.5` 執行 `cargo build --release`。若步驟 1 重編了 FFmpeg，會先 `cargo clean --release -p ffmpeg-sys-the-third`，避免沿用舊的連結結果。
 3. 打包為 `dist/macos/RY_MangaReader.app`（ad-hoc 簽章）。
 4. 驗證 FFmpeg 未啟用 GPL、version3、nonfree，且執行檔不依賴 Homebrew 動態函式庫；任一項不符即中止。
 5. 輸出 `SHA256.txt` 與 `ffmpeg-license-evidence.txt`。
 
-FFmpeg configure 參數與 Windows 不同之處：使用 `--disable-autodetect --enable-pthreads`，未啟用任何硬體解碼（Windows 為 d3d11va / d3d12va / dxva2 / mediafoundation）。
+#### VideoToolbox
+
+macOS 使用 `--disable-autodetect --enable-pthreads --enable-videotoolbox`。播放 H.264、HEVC、VP9 時，會先檢查裝置支援，僅對相容的 8 位元或 10 位元 4:2:0 片源嘗試 VideoToolbox。全範圍色彩、其他色度格式和其他編碼仍由 FFmpeg 軟解。硬解畫格會優先以唯讀方式映射，無法映射時嘗試複製。解碼或轉換失敗時，播放器會嘗試重新開啟軟解並從前一個關鍵畫格追到播放位置。
+
+如需比對，請將下方路徑換成同一支測試影片，分別執行兩次。環境變數僅套用到該次啟動。
+
+```bash
+app=dist/macos/RY_MangaReader.app/Contents/MacOS/RY_MangaReader
+RY_VIDEO_DIAGNOSTICS=1 "$app" "/path/to/video.mp4"
+RY_VIDEO_DIAGNOSTICS=1 RY_DISABLE_VIDEOTOOLBOX=1 "$app" "/path/to/video.mp4"
+```
+
+`decoder=VIDEOTOOLBOX` 表示播放器實際收到了 VideoToolbox 畫格。`pixels` 是送入色彩轉換的像素格式。`present_ms` 是播放器送往介面的影片時間戳記，無法用來判斷螢幕是否顯示了每一幀。平時不用設定這些變數。
 
 腳本已處理的已知問題：
 

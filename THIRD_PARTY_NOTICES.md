@@ -394,6 +394,7 @@ as declared by their package manifests.
 - **egui-video 0.9.0**  MIT
   - License: `vendor/egui-video/LICENSE`
   - The local playback code reuses worker-local scaling buffers and converts eligible opaque video frames directly to RGBA, with an RGB24 fallback.
+  - macOS playback uses FFmpeg's VideoToolbox device, maps decoded frames for conversion and retries in software if needed.
 
 - **ffmpeg-the-third 2.0.1+ffmpeg-7.0**  WTFPL
   - License: `vendor/ffmpeg-the-third/LICENSE`

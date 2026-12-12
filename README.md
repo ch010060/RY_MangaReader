@@ -241,7 +241,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 - 需求：Xcode Command Line Tools、Rust，以及 Homebrew 套件 `cmake`、`meson`、`ninja`、`nasm`、`pkgconf`。
 - FFmpeg 7.1.5 由 `release/` 內的原始碼包編譯為靜態 LGPL 版本，與 Windows 相同未啟用 GPL、nonfree 及 version3。
 - 可從 Finder 雙擊或「打開檔案的應用程式」開啟檔案。
-- 與 Windows 的差異：目前未啟用硬體解碼（VideoToolbox）。
+- 影片播放會在裝置和片源支援時自動使用 VideoToolbox（H.264、HEVC、VP9）。不支援的格式及全範圍色彩影片沿用軟體解碼。若硬解失敗，會嘗試從原播放位置切回軟解。[診斷與停用方式](BUILDING.md#videotoolbox)
 - 建置與打包：`./package-macos-arm64.sh`，輸出 `dist/macos/RY_MangaReader.app`。
 
 詳細步驟請參閱 `BUILDING.md` 的 macOS 章節。
