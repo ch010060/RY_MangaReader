@@ -116,6 +116,13 @@ fn physical_memory() -> Option<(u64, u64)> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_physical_memory_for_the_reader_budget() {
+        let (total, available) = physical_memory().expect("GlobalMemoryStatusEx");
+        assert!(total > 0 && available <= total);
+    }
+
     #[test]
     fn absent_or_low_memory_keeps_original_concurrency_and_disk_fallback() {
         for (total, free) in [(0, 0), (8192, 512), (0, 4096)] {

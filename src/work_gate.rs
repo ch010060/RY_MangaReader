@@ -68,3 +68,33 @@ fn cancelled_request_releases_priority_and_permits_are_reusable() {
     drop((first, second));
     assert!(gate.enter(1, false, &|| true).is_some());
 }
+
+#[test]
+fn visible_page_overtakes_an_already_waiting_probe() {
+    let gate = Gate::default();
+    let busy = gate.enter(1, false, &|| true).unwrap();
+    let (queued, waiting) = std::sync::mpsc::channel();
+    let (entered, order) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for foreground in [false, true] {
+            let gate = &gate;
+            let queued = queued.clone();
+            let entered = entered.clone();
+            scope.spawn(move || {
+                let once = std::sync::Once::new();
+                let _permit = gate
+                    .enter(1, foreground, &|| {
+                        // Called under the gate lock after registering priority.
+                        once.call_once(|| queued.send(()).unwrap());
+                        true
+                    })
+                    .unwrap();
+                entered.send(foreground).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        drop(busy);
+    });
+    drop(entered);
+    assert_eq!(order.into_iter().collect::<Vec<_>>(), [true, false]);
+}
