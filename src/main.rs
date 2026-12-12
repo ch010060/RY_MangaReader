@@ -2269,35 +2269,51 @@ fn make_room_for_thumbnail(directory: &Path, target: &Path, new_size: u64) -> bo
     false
 }
 
-/// RAR / 7z：只讀出壓縮檔裡「第一張」圖片（照壓縮檔內的順序），讀到就停，不需要整包解壓縮
-fn archive_first_image(path: &Path, kind: ArcKind) -> Option<Vec<u8>> {
+/// Read one image by its ordinal in the archive. Solid archives must decode
+/// preceding data, but previews never extract a whole work into memory or to disk.
+fn archive_image(
+    path: &Path,
+    kind: ArcKind,
+    mut ordinal: usize,
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
     match kind {
         ArcKind::SevenZ => {
             let mut reader = open_7z(path).ok()?;
             let mut found: Option<Vec<u8>> = None;
             let mut unpacked_total = 0_u64;
             let mut entry_count = 0usize;
-            let _ = reader.for_each_entries(|entry, r| {
-                entry_count += 1;
-                if entry_count > MAX_ARCHIVE_ENTRIES {
-                    return Ok(false);
-                }
-                if entry.is_directory() {
-                    return Ok(true);
-                }
-                if !is_image_name(entry.name()) {
-                    if discard_stream_limited(r, &mut unpacked_total, None).is_err() {
-                        return Ok(false);
+            use sevenz_rust2::EntryDecision::{Continue, Stop};
+            reader
+                .for_each_entries_with_decision(|entry, r| {
+                    entry_count += 1;
+                    if entry_count > MAX_ARCHIVE_ENTRIES
+                        || cancel.is_some_and(|flag| flag.load(SeqCst))
+                    {
+                        return Ok(Stop);
                     }
-                    return Ok(true);
-                }
-                let mut buf = Vec::new();
-                r.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut buf)?;
-                if buf.len() as u64 <= MAX_ENTRY_BYTES {
-                    found = Some(buf);
-                }
-                Ok(false) // 找到了（或太大而放棄），停止
-            });
+                    if entry.is_directory() || !entry.has_stream() {
+                        return Ok(Continue);
+                    }
+                    let image = is_image_name(entry.name());
+                    if !image || ordinal > 0 {
+                        if image {
+                            ordinal -= 1;
+                        }
+                        if discard_stream_limited(r, &mut unpacked_total, cancel).is_err() {
+                            return Ok(Stop);
+                        }
+                        return Ok(Continue);
+                    }
+                    let mut buf = Vec::new();
+                    let remaining = MAX_ENTRY_BYTES.min(MAX_EXTRACT_TOTAL - unpacked_total);
+                    r.take(remaining + 1).read_to_end(&mut buf)?;
+                    if buf.len() as u64 <= remaining {
+                        found = Some(buf);
+                    }
+                    Ok(Stop)
+                })
+                .ok()?;
             found
         }
         ArcKind::Rar => {
@@ -2307,19 +2323,13 @@ fn archive_first_image(path: &Path, kind: ArcKind) -> Option<Vec<u8>> {
             loop {
                 let header = archive.read_header().ok()??;
                 entry_count += 1;
-                if entry_count > MAX_ARCHIVE_ENTRIES {
+                if entry_count > MAX_ARCHIVE_ENTRIES || cancel.is_some_and(|flag| flag.load(SeqCst))
+                {
                     return None;
                 }
                 let name = header.entry().filename.to_string_lossy().to_string();
                 let is_file = header.entry().is_file();
                 let unpacked_size = header.entry().unpacked_size;
-                if header.entry().is_file()
-                    && is_image_name(&name)
-                    && unpacked_size <= MAX_ENTRY_BYTES
-                {
-                    let (data, _rest) = header.read().ok()?;
-                    return Some(data);
-                }
                 if is_file {
                     if unpacked_size > MAX_ENTRY_BYTES {
                         return None;
@@ -2341,6 +2351,13 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
+                    if is_image_name(&name) {
+                        if ordinal == 0 {
+                            let (data, _rest) = header.read().ok()?;
+                            return Some(data);
+                        }
+                        ordinal -= 1;
+                    }
         .unwrap_or("")
         .to_ascii_lowercase();
     if !path.is_dir() && VIDEO_EXTS.contains(&ext.as_str()) {
@@ -2378,7 +2395,7 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
                 let (mut book, _, _) = Book::open(path, spec).ok()?;
                 book.read(0).ok()?
             }
-            Some(kind) => archive_first_image(path, kind)?,
+            Some(kind) => archive_image(path, kind, 0, None)?,
             None => return None,
         }
     };
@@ -7392,7 +7409,7 @@ impl eframe::App for App {
         let preview_was_open = self.quick_preview.is_open();
         let preview_entry = self.selected_thumb.and_then(|index| {
             self.entries.get(index).filter(|entry| {
-                entry.kind == EntryKind::Image
+                entry.kind != EntryKind::Video
                     && browsing
                     && !typing_in_text
                     && !control_owns_activation
@@ -7412,11 +7429,16 @@ impl eframe::App for App {
         match preview_shortcut {
             quick_preview::Shortcut::Open => {
                 if let Some(entry) = preview_entry {
-                    let thumbnail = match self.thumbs.get(&entry.path) {
-                        Some(Thumb::Ready(texture)) => Some(texture.clone()),
+                    // Folder and solid archive thumbnails may use a different
+                    // ordering than the preview. Avoid flashing the wrong page.
+                    let thumbnail = match (entry.kind, self.thumbs.get(&entry.path)) {
+                        (EntryKind::Image | EntryKind::Pdf, Some(Thumb::Ready(texture))) => {
+                            Some(texture.clone())
+                        }
                         _ => None,
                     };
-                    self.quick_preview.open(entry.path.clone(), thumbnail);
+                    self.quick_preview
+                        .open(ctx, &entry.path, entry.kind, self.sort, thumbnail);
                     if let Some(previous) = &self.thumb_scroll {
                         // Keep the rendered offset and stop any in-flight scroll animation or momentum.
                         let mut scroll = egui::scroll_area::State::default();
@@ -9264,7 +9286,12 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
-        self.quick_preview.show(ctx, lang);
+        self.quick_preview.show(
+            ctx,
+            lang,
+            self.state.shows_file_info(),
+            toast_notice.is_some(),
+        );
         if let Some((message, alpha)) = toast_notice {
             theme::paint_toast(ctx, &message, alpha, self.fullscreen);
         }
