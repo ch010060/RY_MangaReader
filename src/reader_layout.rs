@@ -18,7 +18,8 @@ pub(crate) struct SpreadLayout {
     video_breaks: BTreeSet<usize>,
     wide: BTreeSet<usize>,
     unknown: BTreeSet<usize>,
-    scan: Option<mpsc::Receiver<Vec<(usize, bool)>>>,
+    failed_probes: BTreeSet<usize>,
+    scan: Option<mpsc::Receiver<Vec<(usize, Option<bool>)>>>,
     lifetime: Arc<()>,
     waiting: Option<usize>,
 }
@@ -56,6 +57,7 @@ impl SpreadLayout {
 
     pub(crate) fn record(&mut self, page: usize, wide: bool) {
         self.unknown.remove(&page);
+        self.failed_probes.remove(&page);
         if wide {
             self.wide.insert(page);
         } else {
@@ -129,7 +131,13 @@ impl SpreadLayout {
                     self.scan = None;
                     for (i, wide) in results {
                         if self.unknown.contains(&i) {
-                            self.record(i, wide);
+                            if let Some(wide) = wide {
+                                self.record(i, wide);
+                            } else {
+                                // A missing or invalid source stays unknown until the page
+                                // loader runs. Do not re-scan it on every repaint.
+                                self.failed_probes.insert(i);
+                            }
                         }
                     }
                 }
@@ -141,7 +149,12 @@ impl SpreadLayout {
             return;
         }
         let floor = self.floor(page, cover, manual);
-        let mut missing = self.unknown.range(floor..page).rev().peekable();
+        let mut missing = self
+            .unknown
+            .range(floor..page)
+            .rev()
+            .filter(|i| !self.failed_probes.contains(i))
+            .peekable();
         if missing.peek().is_none() {
             return;
         }
@@ -168,10 +181,9 @@ impl SpreadLayout {
                     is_landscape(source.ok()?, &mut zip)
                 }))
                 .ok()
-                .flatten()
-                .unwrap_or(false);
+                .flatten();
                 results.push((i, wide));
-                if wide {
+                if wide == Some(true) {
                     break;
                 }
             }
@@ -184,12 +196,18 @@ impl SpreadLayout {
 
 fn is_landscape(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>) -> Option<bool> {
     match source {
-        PageSource::File { path, .. } => landscape_header(File::open(path).ok()?),
+        PageSource::File { path, .. } => {
+            let file = File::open(path).ok()?;
+            let size = file.metadata().ok()?.len();
+            landscape_header(file, size)
+        }
         PageSource::ZipEntry { path, index } => {
             if zip.is_none() {
                 *zip = Some(zip::ZipArchive::new(File::open(path).ok()?).ok()?);
             }
-            landscape_header(zip.as_mut()?.by_index(index).ok()?)
+            let entry = zip.as_mut()?.by_index(index).ok()?;
+            let size = entry.size();
+            landscape_header(entry, size)
         }
         PageSource::PdfPage { pdf, index } => {
             let (w, h) = pdf.pages().get(index)?.render_dimensions();
@@ -198,23 +216,41 @@ fn is_landscape(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>) -> 
     }
 }
 
-fn landscape_header(mut reader: impl Read) -> Option<bool> {
+// Mirror decode_dynamic's format dispatch and presentation transforms.
+fn display_dimensions(bytes: &[u8], source_len: u64) -> Option<(u32, u32)> {
     use image::{ImageDecoder, ImageFormat};
+    if super::avif::is_avif(bytes) {
+        return super::avif::dimensions(bytes, source_len);
+    }
+    if super::jpeg_xl::is_jpeg_xl(bytes) {
+        return super::jpeg_xl::dimensions(bytes);
+    }
+    let format = image::guess_format(bytes).ok()?;
+    let mut decoder = super::limited_decoder(bytes, format).ok()?;
+    let (w, h) = decoder.dimensions();
+    if format == ImageFormat::Tiff && decoder.orientation().ok()?.to_exif() >= 5 {
+        Some((h, w))
+    } else {
+        Some((w, h))
+    }
+}
+
+fn landscape_header(mut reader: impl Read, source_len: u64) -> Option<bool> {
+    if source_len == 0 || source_len > super::MAX_ENTRY_BYTES {
+        return None;
+    }
     let mut bytes = Vec::new();
-    for limit in [4096, 65536] {
+    // Some files store metadata after a large profile or the pixel payload.
+    // Only extend an inconclusive probe up to the normal page size limit.
+    for limit in [4096, 65536, source_len] {
         (&mut reader)
             .take(limit - bytes.len() as u64)
             .read_to_end(&mut bytes)
             .ok()?;
-        let format = image::guess_format(&bytes).ok()?;
-        if let Ok(mut decoder) = super::limited_decoder(&bytes, format) {
-            let (w, h) = decoder.dimensions();
-            if format == ImageFormat::Tiff && decoder.orientation().ok()?.to_exif() >= 5 {
-                return Some(h > w);
-            }
+        if let Some((w, h)) = display_dimensions(&bytes, source_len) {
             return Some(w > h);
         }
-        if bytes.len() < limit as usize {
+        if bytes.len() as u64 >= source_len || bytes.len() < limit as usize {
             break;
         }
     }
@@ -355,10 +391,84 @@ mod tests {
     }
 
     #[test]
+    fn late_jpeg_dimensions_and_inconclusive_probes() {
+        use std::io::Cursor;
+        let mut jpeg = Cursor::new(Vec::new());
+        image::RgbImage::new(120, 80)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut bytes = vec![0xff, 0xd8];
+        for _ in 0..2 {
+            bytes.extend_from_slice(&[0xff, 0xfe, 0xa0, 0x02]);
+            bytes.resize(bytes.len() + 40960, 0);
+        }
+        bytes.extend_from_slice(&jpeg.into_inner()[2..]);
+        assert_eq!(landscape_header(&bytes[..], bytes.len() as u64), Some(true));
+        let (tx, rx) = mpsc::channel();
+        let mut view = SpreadLayout::new(2, &[]);
+        view.record(1, false);
+        view.scan = Some(rx);
+        tx.send(vec![(0, None)]).unwrap();
+        view.resolve(
+            &egui::Context::default(),
+            &Book::Folder { files: vec![] },
+            None,
+            1,
+            false,
+            &BTreeSet::new(),
+        );
+        assert!(view.unknown.contains(&0));
+        assert!(!view.waiting_for(1));
+        assert!(view.scan.is_none());
+        view.record(0, true);
+        assert_eq!(view.pages(1, 2, false, &BTreeSet::new()), [1]);
+    }
+
+    #[test]
+    fn special_formats_use_display_dimensions_without_decoding_pixels() {
+        let rotated = include_bytes!("../tests/fixtures/presentation.avif");
+        let avif = include_bytes!("../tests/fixtures/transparent.avif");
+        let jxl = include_bytes!("../tests/fixtures/transparent.jxl");
+        // Model a larger AVIF by increasing the primary item's byte length
+        // in iloc. The first 4 KiB still contains all the required metadata.
+        let mut large = avif.to_vec();
+        let iloc = large
+            .windows(4)
+            .position(|box_type| box_type == b"iloc")
+            .unwrap();
+        let size = iloc + 22;
+        assert_eq!(&large[size..size + 4], &39_u32.to_be_bytes());
+        large[size..size + 4].copy_from_slice(&100_000_u32.to_be_bytes());
+        large.resize(100_448, 0);
+        let mut reader = std::io::Cursor::new(&large);
+        assert_eq!(
+            landscape_header(&mut reader, large.len() as u64),
+            Some(true)
+        );
+        assert_eq!(reader.position(), 4096);
+        assert_eq!(
+            landscape_header(&rotated[..], rotated.len() as u64),
+            Some(false)
+        );
+        assert_eq!(landscape_header(&jxl[..72], jxl.len() as u64), Some(true));
+    }
+
+    #[test]
     fn jump_into_unseen_pages_resolves_headers_back_to_nearest_landscape() {
+        for wide_page in [None, Some("transparent.avif"), Some("transparent.jxl")] {
+            check_jump(wide_page);
+        }
+    }
+
+    fn check_jump(wide_page: Option<&str>) {
         let dir = tempfile::tempdir().unwrap();
         let files = (0..7)
             .map(|i| {
+                if let (2, Some(name)) = (i, wide_page) {
+                    return Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures")
+                        .join(name);
+                }
                 let path = dir.path().join(format!("{i}.png"));
                 let (w, h) = if i == 2 { (120, 80) } else { (80, 120) };
                 image::RgbImage::new(w, h).save(&path).unwrap();
