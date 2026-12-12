@@ -365,10 +365,30 @@ impl Page {
         result
     }
 
-    pub(super) fn parallel_probe(&self) -> bool {
-        self.reader
-            .upgrade()
-            .is_some_and(|r| r.workers() > 1 && r.groups[&self.group].len() == 1)
+    pub(super) fn parallel_group(&self) -> Option<usize> {
+        let reader = self.reader.upgrade()?;
+        (reader.workers() > 1).then_some(self.group)
+    }
+
+    pub(super) fn probe_prefix(&self, buf: &mut [u8], wanted: &dyn Fn() -> bool) -> Option<u64> {
+        let reader = self.reader.upgrade()?;
+        let current = || !reader.cancel.load(SeqCst) && wanted();
+        if reader.groups[&self.group].len() > 1 {
+            let solid = reader.solid.as_ref()?;
+            let location = solid
+                .wait(&reader, self.group, self.ordinal, false, &current)?
+                .ok()?;
+            let size = solid.prefix(location, buf)?;
+            return current().then_some(size);
+        }
+        let Backend::Seven(index) = &reader.backend else {
+            return None;
+        };
+        let _permit = reader.seven_gate.enter(reader.workers(), false, &current)?;
+        reader.source.check().ok()?;
+        let size = index.prefix(&reader.source.path, self.group, self.ordinal, buf)?;
+        reader.source.check().ok()?;
+        current().then_some(size)
     }
 
     pub(super) fn read(self) -> Result<Vec<u8>, String> {
@@ -408,13 +428,10 @@ impl Page {
                 })
                 .and_then(|()| data.ok_or_else(|| "壓縮檔內容不完整".into()))
         } else {
-            reader.solid.as_ref().unwrap().read(
-                &reader,
-                self.group,
-                self.ordinal,
-                foreground,
-                &current,
-            )?
+            let solid = reader.solid.as_ref().unwrap();
+            solid
+                .wait(&reader, self.group, self.ordinal, foreground, &current)?
+                .and_then(|location| solid.load(location))
         };
         if result.is_err() {
             reader.failed.store(true, SeqCst);
@@ -476,14 +493,14 @@ impl Solid {
         Ok(())
     }
 
-    fn read(
+    fn wait(
         &self,
         reader: &Shared,
         group: usize,
         ordinal: usize,
         foreground: bool,
         current: &dyn Fn() -> bool,
-    ) -> Option<Result<Vec<u8>, String>> {
+    ) -> Option<Result<Location, String>> {
         let mut state = self.state.lock().unwrap();
         if !state.started.contains(&group) {
             if let Some(demand) = state.pending.iter_mut().find(|d| d.group == group) {
@@ -518,7 +535,22 @@ impl Solid {
                 .0;
         };
         drop(state);
-        Some(reader.source.check().and_then(|()| self.load(location)))
+        Some(reader.source.check().map(|()| location))
+    }
+
+    // Never clone or read back a multi-MiB cached page just to get its dimensions.
+    fn prefix(&self, location: Location, buf: &mut [u8]) -> Option<u64> {
+        match location {
+            Location::Memory(bytes) => {
+                buf.copy_from_slice(bytes.get(..buf.len())?);
+                Some(bytes.len() as u64)
+            }
+            Location::Disk(offset, size) if size >= buf.len() => {
+                self.read_at(offset, buf).ok()?;
+                Some(size as u64)
+            }
+            _ => None,
+        }
     }
 
     fn load(&self, location: Location) -> Result<Vec<u8>, String> {
@@ -527,12 +559,16 @@ impl Solid {
             Location::Disk(offset, size) => (offset, size),
         };
         let mut data = vec![0; size];
+        self.read_at(offset, &mut data)?;
+        Ok(data)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         let mut handle = self.file.lock().unwrap();
         let file = handle.as_mut().ok_or("暫存檔已關閉")?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
-        file.read_exact(&mut data).map_err(|e| e.to_string())?;
-        Ok(data)
+        file.read_exact(buf).map_err(|e| e.to_string())
     }
 }
 
@@ -577,7 +613,11 @@ fn solid_cache_spills_under_pressure_and_keeps_every_page_readable() {
     solid.store(2, vec![22; 8], 8).unwrap();
     let get = |i| {
         let location = solid.state.lock().unwrap().ready[&i].clone();
-        solid.load(location).unwrap()
+        let mut prefix = [0; 2];
+        assert_eq!(solid.prefix(location.clone(), &mut prefix).unwrap(), 8);
+        let data = solid.load(location).unwrap();
+        assert_eq!(&data[..2], &prefix);
+        data
     };
     assert_eq!(get(1), vec![11; 8]);
     assert_eq!(get(2), vec![22; 8]);

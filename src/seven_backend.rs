@@ -103,6 +103,56 @@ pub(super) fn list(path: &Path, cancel: &AtomicBool) -> Result<Option<(Vec<Item>
 }
 
 impl Index {
+    fn open_checked(&self, path: &Path) -> Result<File, String> {
+        let file = File::open(path).map_err(|e| format!("無法讀取 7z：{e}"))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.len() != self.size || meta.modified().ok() != self.modified {
+            return Err("壓縮檔已變更，請重新開啟".into());
+        }
+        Ok(file)
+    }
+
+    // A spread probe is only a hint. Stop the decoder before it drains the
+    // payload. Actual page reads must still go through decode and verify CRC.
+    pub(super) fn prefix(
+        &self,
+        path: &Path,
+        group: usize,
+        ordinal: usize,
+        buf: &mut [u8],
+    ) -> Option<u64> {
+        if self.archive.stream_map.block_first_file_index.get(group) != Some(&ordinal) {
+            return None;
+        }
+        let entry = self.archive.files.get(ordinal)?;
+        if !is_page(entry) || entry.size <= buf.len() as u64 {
+            return None;
+        }
+        let mut file = self.open_checked(path).ok()?;
+        let password = Password::empty();
+        let decoder = BlockDecoder::new_with_memory_limit(
+            1,
+            MAX_7Z_MEMORY_KB,
+            group,
+            &self.archive,
+            &password,
+            &mut file,
+        );
+        // A block containing just one image may also contain non-image files.
+        if decoder.entry_count() != 1 {
+            return None;
+        }
+        let mut size = None;
+        decoder
+            .for_each_entries(&mut |entry, reader| {
+                reader.read_exact(buf)?;
+                size = Some(entry.size);
+                Ok(false)
+            })
+            .ok()?;
+        size
+    }
+
     pub(super) fn decode(
         &self,
         path: &Path,
@@ -113,11 +163,7 @@ impl Index {
         if cancel.load(SeqCst) {
             return Err("已取消".into());
         }
-        let mut file = File::open(path).map_err(|e| format!("無法讀取 7z：{e}"))?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        if meta.len() != self.size || meta.modified().ok() != self.modified {
-            return Err("壓縮檔已變更，請重新開啟".into());
-        }
+        let mut file = self.open_checked(path)?;
         let mut ordinal = *self
             .archive
             .stream_map
@@ -203,6 +249,38 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn header_probe_skips_payload_without_approving_damaged_pages_or_solid_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.cb7");
+        let cancel = AtomicBool::new(false);
+        let mut bytes = fixture(INDEPENDENT);
+        bytes[34] ^= 1; // Corrupt the last byte of the first page.
+        std::fs::write(&path, bytes).unwrap();
+        let (items, index) = list(&path, &cancel).unwrap().unwrap();
+        let first = &items[0];
+        let mut buf = [0; 2];
+        assert_eq!(
+            index.prefix(&path, first.group, first.ordinal, &mut buf),
+            Some(3)
+        );
+        assert_eq!(&buf, b"ab");
+        assert_eq!(
+            index.prefix(&path, first.group, items[1].ordinal, &mut buf),
+            None
+        );
+        assert!(index
+            .decode(&path, first.group, &cancel, &mut |_, _| Ok(()))
+            .is_err());
+
+        std::fs::write(&path, fixture(SOLID)).unwrap();
+        let (items, index) = list(&path, &cancel).unwrap().unwrap();
+        assert_eq!(
+            index.prefix(&path, items[0].group, items[0].ordinal, &mut buf),
+            None
+        );
     }
 
     #[test]
