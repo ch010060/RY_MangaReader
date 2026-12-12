@@ -32,11 +32,15 @@ mod page_jump;
 mod page_overview;
 mod page_scrub;
 mod quick_preview;
+mod rar_backend;
 mod reader_layout;
 mod reader_tools;
 mod reading_preferences;
+mod seven_backend;
+mod stream_archive;
 mod theme;
 mod work_completion;
+mod zip_reader;
 
 use image_display::{AutoTone, Resampler, Resampling, Rotation};
 
@@ -617,8 +621,9 @@ enum PageSource {
         path: PathBuf,
         extracted: bool,
     },
+    Stream(stream_archive::Page),
     ZipEntry {
-        path: PathBuf,
+        archive: std::sync::Weak<zip_reader::Archive>,
         index: usize,
     },
     PdfPage {
@@ -643,26 +648,7 @@ struct PageResult {
     page: Option<Result<DecodedPage, String>>,
 }
 
-/// 從 ZIP 讀出一個檔案，同時限制實際讀取量
-fn read_zip_file(
-    archive: &mut zip::ZipArchive<File>,
-    idx: usize,
-) -> Result<(Vec<u8>, Option<zip::DateTime>), String> {
-    let mut f = archive.by_index(idx).map_err(|e| e.to_string())?;
-    let cap = f.size().min(64 << 20) as usize;
-    let mut buf = Vec::with_capacity(cap);
-    // 檔頭宣告的大小可能是假的，實際讀取時也要設上限（防 zip bomb）
-    (&mut f)
-        .take(MAX_ENTRY_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
-    if buf.len() as u64 > MAX_ENTRY_BYTES {
-        return Err("這個檔案解壓縮後太大，已略過".to_string());
-    }
-    Ok((buf, f.last_modified()))
-}
-
-/// 背景執行緒用：每次自己開一個 ZIP 把手（不和畫面共用，也不長期占著檔案，關書後不會鎖住壓縮檔）
+/// 背景讀取頁面，ZIP 工作只在實際讀取期間持有已開啟的檔案。
 fn load_page_bytes(source: PageSource) -> Result<(Vec<u8>, Option<chrono::NaiveDateTime>), String> {
     match source {
         PageSource::File { path, extracted } => {
@@ -678,12 +664,12 @@ fn load_page_bytes(source: PageSource) -> Result<(Vec<u8>, Option<chrono::NaiveD
             let bytes = read_file_handle_limited(file, MAX_ENTRY_BYTES)?;
             Ok((bytes, modified))
         }
-        PageSource::ZipEntry { path, index } => {
-            let file = File::open(&path).map_err(|e| e.to_string())?;
-            let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-            read_zip_file(&mut archive, index)
-                .map(|(bytes, modified)| (bytes, modified.and_then(file_info::zip_time)))
-        }
+        PageSource::Stream(page) => page.read().map(|bytes| (bytes, None)),
+        PageSource::ZipEntry { archive, index } => archive
+            .upgrade()
+            .ok_or_else(|| "壓縮檔已關閉".to_string())?
+            .read(index)
+            .map(|(bytes, modified)| (bytes, modified.and_then(file_info::zip_time))),
         PageSource::PdfPage { .. } => Err("內部錯誤：PDF 頁面需直接繪製".to_string()),
     }
 }
@@ -1052,11 +1038,15 @@ enum Book {
         files: Vec<PathBuf>,
     },
     Zip {
-        archive: zip::ZipArchive<File>,
+        archive: Arc<zip_reader::Archive>,
         entries: Vec<(usize, String)>,
         skipped_entries: usize,
     },
-    /// RAR / 7z：先把圖片解壓縮到暫存資料夾，關閉時自動刪除
+    Stream {
+        reader: stream_archive::Reader,
+        names: Vec<String>,
+    },
+    /// 分卷等需要完整解壓的相容路徑。
     Extracted {
         files: Vec<PathBuf>,
         names: Vec<String>,
@@ -1609,8 +1599,7 @@ impl<'a> Extractor<'a> {
     }
 }
 
-/// 解開 RAR / 7z。這兩種格式多半是「固態壓縮」，無法直接跳到第 N 張，
-/// 所以一次全部解出來。
+/// 快速預覽、縮圖與相容路徑共用的 7z 讀取器。
 fn open_7z(path: &Path) -> Result<sevenz_rust2::ArchiveReader<File>, String> {
     let file = File::open(path).map_err(|e| format!("無法讀取 7z：{e}"))?;
     let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
@@ -1624,6 +1613,21 @@ fn open_7z(path: &Path) -> Result<sevenz_rust2::ArchiveReader<File>, String> {
     Ok(reader)
 }
 
+fn open_archive(
+    path: &Path,
+    kind: ArcKind,
+    progress: Option<&Sender<LoadMsg>>,
+    cancel: &AtomicBool,
+) -> Result<Book, String> {
+    if kind == ArcKind::Zip {
+        return zip_reader::open(path, Some(cancel));
+    }
+    match stream_archive::open(path, kind, cancel)? {
+        Some(book) => Ok(book),
+        None => extract_archive(path, kind, progress, Some(cancel)),
+    }
+}
+
 fn extract_archive(
     path: &Path,
     kind: ArcKind,
@@ -1634,37 +1638,38 @@ fn extract_archive(
     let mut single_file = true;
     match kind {
         ArcKind::SevenZ => {
+            use sevenz_rust2::EntryDecision::{Continue, Stop};
             let mut reader = open_7z(path)?;
             let mut failure: Option<String> = None;
             let mut entry_count = 0usize;
             reader
-                .for_each_entries(|entry, r| {
+                .for_each_entries_with_decision(|entry, r| {
                     entry_count += 1;
                     if entry_count > MAX_ARCHIVE_ENTRIES {
                         failure = Some("壓縮檔項目數超過安全上限，已停止".to_string());
-                        return Ok(false);
+                        return Ok(Stop);
                     }
                     if ex.cancelled() {
                         failure = Some("已取消".to_string());
-                        return Ok(false);
+                        return Ok(Stop);
                     }
                     if entry.is_directory() {
-                        return Ok(true);
+                        return Ok(Continue);
                     }
                     if !is_image_name(entry.name()) {
                         if let Err(e) = ex.discard(r) {
                             failure = Some(e);
-                            return Ok(false);
+                            return Ok(Stop);
                         }
-                        return Ok(true);
+                        return Ok(Continue);
                     }
                     let mut buf = Vec::new();
                     r.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut buf)?;
                     if let Err(e) = ex.add(entry.name(), &buf) {
                         failure = Some(e);
-                        return Ok(false);
+                        return Ok(Stop);
                     }
-                    Ok(true)
+                    Ok(Continue)
                 })
                 .map_err(|e| format!("解壓縮 7z 失敗：{e}"))?;
             if let Some(e) = failure {
@@ -1733,6 +1738,7 @@ impl Book {
             Book::Zip {
                 skipped_entries, ..
             } => *skipped_entries == 0,
+            Book::Stream { reader, .. } => reader.healthy(),
             Book::Extracted { single_file, .. } => *single_file,
             Book::Pdf { .. } => false,
         }
@@ -1775,63 +1781,8 @@ impl Book {
         }
 
         match detect_archive(path) {
-            Some(ArcKind::Zip) => {
-                let file = File::open(path).map_err(|e| format!("無法開啟檔案：{e}"))?;
-                let mut archive =
-                    zip::ZipArchive::new(file).map_err(|e| format!("無法讀取 ZIP：{e}"))?;
-                if archive.len() > MAX_ARCHIVE_ENTRIES {
-                    return Err("壓縮檔項目數超過安全上限，已停止".to_string());
-                }
-                let mut entries: Vec<(usize, String)> = Vec::new();
-                let mut skipped_entries = 0;
-                let has_duplicate_names = archive.has_duplicate_names();
-                for i in 0..archive.len() {
-                    // 逐項檢查標頭；單一項目損毀時略過它，繼續讀取其他項目。
-                    let entry = if has_duplicate_names {
-                        // 重複名稱會觸發 zip 套件的全檔拒絕；此程式只讀取、不解壓到名稱路徑，
-                        // 因此仍逐項讀取，讓其他有效項目可用。
-                        archive.by_index(i)
-                    } else {
-                        archive.by_index_with_options(
-                            i,
-                            zip::read::ZipReadOptions::new().enforce_header_consistency(true),
-                        )
-                    };
-                    let f = match entry {
-                        Ok(f) => f,
-                        Err(_) => {
-                            skipped_entries += 1;
-                            continue;
-                        }
-                    };
-                    if f.is_dir() {
-                        continue;
-                    }
-                    let name = decode_name(f.name_raw());
-                    if is_image_name(&name) && !name.contains("__MACOSX") {
-                        if entries.len() >= MAX_EXTRACT_FILES {
-                            return Err("壓縮檔圖片數量超過安全上限，已停止".to_string());
-                        }
-                        entries.push((i, name));
-                    }
-                }
-                if entries.is_empty() {
-                    return Err("這個壓縮檔裡沒有支援的圖片".to_string());
-                }
-                entries.sort_by(|a, b| natural_cmp(&a.1, &b.1));
-                Ok((
-                    Book::Zip {
-                        archive,
-                        entries,
-                        skipped_entries,
-                    },
-                    path.to_path_buf(),
-                    None,
-                ))
-            }
             Some(k) => {
-                // RAR / 7z（App 會改走背景執行緒；這裡是同步的備用路徑）
-                let book = extract_archive(path, k, None, None)?;
+                let book = open_archive(path, k, None, &AtomicBool::new(false))?;
                 Ok((book, path.to_path_buf(), None))
             }
             None if path
@@ -1859,6 +1810,7 @@ impl Book {
         match self {
             Book::Folder { files } => files.len(),
             Book::Zip { entries, .. } => entries.len(),
+            Book::Stream { names, .. } => names.len(),
             Book::Extracted { files, .. } => files.len(),
             Book::Pdf { page_count, .. } => *page_count,
         }
@@ -1871,14 +1823,15 @@ impl Book {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),
             Book::Zip { entries, .. } => entries[i].1.clone(),
-            Book::Extracted { names, .. } => names[i].clone(),
+            Book::Stream { names, .. } | Book::Extracted { names, .. } => names[i].clone(),
             Book::Pdf { .. } => format!("Page {}", i + 1),
         }
     }
 
     /// 第 i 頁的來源（交給背景執行緒去讀檔 / 解壓縮）
-    fn page_source(&self, i: usize, book_path: Option<&Path>) -> Result<PageSource, String> {
+    fn page_source(&self, i: usize, _book_path: Option<&Path>) -> Result<PageSource, String> {
         match self {
+            Book::Stream { reader, .. } => reader.page(i).map(PageSource::Stream),
             Book::Folder { files } | Book::Extracted { files, .. } => files
                 .get(i)
                 .cloned()
@@ -1887,11 +1840,12 @@ impl Book {
                     extracted: matches!(self, Book::Extracted { .. }),
                 })
                 .ok_or_else(|| "頁碼超出範圍".to_string()),
-            Book::Zip { entries, .. } => {
+            Book::Zip {
+                archive, entries, ..
+            } => {
                 let (index, _) = entries.get(i).ok_or_else(|| "頁碼超出範圍".to_string())?;
-                let path = book_path.ok_or_else(|| "找不到壓縮檔路徑".to_string())?;
                 Ok(PageSource::ZipEntry {
-                    path: path.to_path_buf(),
+                    archive: Arc::downgrade(archive),
                     index: *index,
                 })
             }
@@ -1910,10 +1864,11 @@ impl Book {
     fn read(&mut self, i: usize) -> Result<Vec<u8>, String> {
         match self {
             Book::Folder { files } => read_file_limited(&files[i]),
+            Book::Stream { reader, .. } => reader.page(i)?.read(),
             Book::Extracted { files, .. } => read_file_limited(&files[i]),
             Book::Zip {
                 archive, entries, ..
-            } => read_zip_file(archive, entries[i].0).map(|(bytes, _)| bytes),
+            } => archive.read(entries[i].0).map(|(bytes, _)| bytes),
             Book::Pdf { .. } => Err("PDF 頁面不是圖片檔案".to_string()),
         }
     }
@@ -4527,6 +4482,9 @@ struct PlaybackKey {
 }
 
 struct Loading {
+    // ZIP used to skip unreadable siblings synchronously. Resume only the
+    // original navigation request, with completion actions disarmed.
+    remaining: Option<(bool, std::vec::IntoIter<PathBuf>)>,
     rx: Receiver<LoadMsg>,
     path: PathBuf,
     count: usize,
@@ -5330,12 +5288,10 @@ impl App {
             self.start_open_pdf(path);
             return;
         }
-        // RAR / 7z：在背景執行緒解壓縮，視窗才不會卡住
+        // Directory parsing and header validation can involve thousands of seeks.
         if let Some(kind) = detect_archive(&path) {
-            if kind != ArcKind::Zip {
-                self.start_extract(path, kind);
-                return;
-            }
+            self.start_archive(path, kind);
+            return;
         }
         self.loading = None;
         let source = self.archive_snapshot(&path);
@@ -5348,7 +5304,8 @@ impl App {
         }
     }
 
-    fn start_extract(&mut self, path: PathBuf, kind: ArcKind) {
+    fn start_archive(&mut self, path: PathBuf, kind: ArcKind) {
+        let ctx = self.egui_ctx.clone();
         let source = self.archive_snapshot(&path);
         let (tx, rx) = mpsc::channel();
         let worker_path = path.clone();
@@ -5356,15 +5313,18 @@ impl App {
         let worker_cancel = cancel.clone();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                extract_archive(&worker_path, kind, Some(&tx), Some(&*worker_cancel))
+                open_archive(&worker_path, kind, Some(&tx), &worker_cancel)
             }))
             .unwrap_or_else(|_| Err("解壓縮時發生內部錯誤（檔案可能已損毀）".to_string()))
             .map(|book| (book, worker_path.clone()));
             // 如果使用者已經改開別的檔案，接收端已關閉，
             // 這裡送不出去的 Book 會被丟棄並自動清掉暫存檔
-            let _ = tx.send(LoadMsg::Done(result));
+            if tx.send(LoadMsg::Done(result)).is_ok() {
+                ctx.request_repaint();
+            }
         });
         self.loading = Some(Loading {
+            remaining: None,
             rx,
             path,
             count: 0,
@@ -5419,6 +5379,7 @@ impl App {
             return;
         }
         self.loading = Some(Loading {
+            remaining: None,
             rx,
             path,
             count: 0,
@@ -5450,6 +5411,7 @@ impl App {
             Book::Zip {
                 skipped_entries, ..
             } => *skipped_entries,
+            Book::Stream { reader, .. } => reader.skipped(),
             _ => 0,
         };
         let key = effective.to_string_lossy().to_string();
@@ -5469,6 +5431,7 @@ impl App {
             | Book::Extracted {
                 single_file: true, ..
             } => archive_source,
+            Book::Stream { .. } if skipped_entries == 0 => archive_source,
             _ => None,
         };
         if action != FinishAction::None && (source.is_some() || skipped_entries > 0) {
@@ -5588,6 +5551,7 @@ impl App {
             Some(r) => {
                 l.finished = true;
                 let source = l.source.take();
+                let remaining = l.remaining.take();
                 self.loading = None;
                 match r {
                     Ok((book, path)) => self.install_book(book, path, None, source),
@@ -5595,6 +5559,9 @@ impl App {
                         self.cancel_pending_finish();
                         self.nav_start = None;
                         self.status = e;
+                        if let Some((forward, candidates)) = remaining {
+                            self.open_sibling(candidates, forward, false);
+                        }
                     }
                 }
             }
@@ -6122,10 +6089,22 @@ impl App {
         } else {
             list[..pos].iter().rev().cloned().collect()
         };
-        let start = NavStart::First;
-        let mut finish = forward && manual && self.reading_round.finished(self.page);
+        let finish = forward
+            && manual
+            && self.reading_round.finished(self.page)
+            && !matches!(&self.book, Some(Book::Stream { reader, .. }) if !reader.healthy());
 
-        for cand in candidates {
+        self.open_sibling(candidates.into_iter(), forward, finish);
+    }
+
+    fn open_sibling(
+        &mut self,
+        mut candidates: std::vec::IntoIter<PathBuf>,
+        forward: bool,
+        mut finish: bool,
+    ) {
+        let start = NavStart::First;
+        while let Some(cand) = candidates.next() {
             if cand
                 .extension()
                 .and_then(|e| e.to_str())
@@ -6144,13 +6123,15 @@ impl App {
                 return;
             }
             if let Some(kind) = detect_archive(&cand) {
-                if kind != ArcKind::Zip {
-                    // RAR / 7z 要在背景解壓縮，完成後才會切換
-                    self.arm_finish(finish, cand.clone());
-                    self.nav_start = Some(start);
-                    self.start_extract(cand, kind);
-                    return;
+                self.arm_finish(finish, cand.clone());
+                self.nav_start = Some(start);
+                self.start_archive(cand, kind);
+                if kind == ArcKind::Zip && !candidates.as_slice().is_empty() {
+                    if let Some(loading) = &mut self.loading {
+                        loading.remaining = Some((forward, candidates));
+                    }
                 }
+                return;
             }
             let source = self.archive_snapshot(&cand);
             if let Ok((book, effective, _)) = Book::open(&cand, self.sort) {
@@ -6201,6 +6182,7 @@ impl App {
             return;
         };
         if self.book_path.as_ref() != Some(&pending.destination)
+            || matches!(&self.book, Some(Book::Stream { reader, .. }) if !reader.healthy())
             || self.state.finish_action != pending.action
             || pending.source.is_same_work(&pending.destination)
         {
@@ -6287,7 +6269,12 @@ impl App {
         if self.loading.is_none()
             && matches!(
                 self.book,
-                Some(Book::Folder { .. } | Book::Zip { .. } | Book::Extracted { .. })
+                Some(
+                    Book::Folder { .. }
+                        | Book::Zip { .. }
+                        | Book::Stream { .. }
+                        | Book::Extracted { .. }
+                )
             )
         {
             if let Some(path) = self.book_path.clone() {
@@ -6936,7 +6923,7 @@ impl App {
     fn file_list_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         let in_archive = matches!(
             self.book,
-            Some(Book::Zip { .. }) | Some(Book::Extracted { .. })
+            Some(Book::Zip { .. } | Book::Stream { .. } | Book::Extracted { .. })
         );
         let total_items = if in_archive {
             self.book_len()
@@ -8134,6 +8121,13 @@ impl eframe::App for App {
                     Language::SimplifiedChinese => format!("正在載入 PDF {filename}…"),
                     Language::English => format!("Loading PDF {filename}…"),
                     Language::Japanese => format!("PDF {filename} を読み込み中…"),
+                }
+            } else if l.count == 0 {
+                match self.state.language {
+                    Language::TraditionalChinese => format!("正在讀取壓縮檔目錄 {filename}…"),
+                    Language::SimplifiedChinese => format!("正在读取压缩文件目录 {filename}…"),
+                    Language::English => format!("Indexing {filename}…"),
+                    Language::Japanese => format!("{filename} の目次を読み込み中…"),
                 }
             } else {
                 match self.state.language {

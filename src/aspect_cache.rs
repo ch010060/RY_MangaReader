@@ -62,7 +62,7 @@ impl AspectKey {
                 Book::Extracted {
                     single_file: false, ..
                 } => return None,
-                Book::Extracted { names, .. } => names.hash(&mut hash),
+                Book::Stream { names, .. } | Book::Extracted { names, .. } => names.hash(&mut hash),
                 Book::Zip { entries, .. } => entries.hash(&mut hash),
                 _ => {}
             }
