@@ -34,6 +34,10 @@ pub(crate) fn show_control_keyboard_focus(ui: &egui::Ui, response: &egui::Respon
     ui.ctx().data_mut(|data| {
         data.insert_temp(response.id.with("owns-activation-keys"), pass);
     });
+    paint_keyboard_focus(ui, response, rounding);
+}
+
+pub(crate) fn paint_keyboard_focus(ui: &egui::Ui, response: &egui::Response, rounding: f32) {
     if response.has_focus() && ui.is_rect_visible(response.rect) {
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),

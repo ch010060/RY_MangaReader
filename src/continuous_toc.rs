@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     decode_dynamic, display_name, egui, load_page_bytes, render_pdf_page, theme, thumbnail_color,
-    tr, Book, Language, PageSource, THUMB_GEN_SIDE,
+    tr, Book, Language, PageSource, Rotation, THUMB_GEN_SIDE,
 };
 
 const THUMB_ROW_HEIGHT: f32 = 142.0;
@@ -52,7 +52,7 @@ struct ThumbnailResult {
     image: Option<egui::ColorImage>,
 }
 
-fn decode_thumbnail(source: PageSource) -> Option<egui::ColorImage> {
+pub(crate) fn decode_thumbnail(source: PageSource) -> Option<egui::ColorImage> {
     match source {
         PageSource::PdfPage { pdf, index } => render_pdf_page(&pdf, index, THUMB_GEN_SIDE).ok(),
         image_source => {
@@ -78,6 +78,8 @@ pub(crate) struct ContinuousToc {
     awaiting_thumbnail: bool,
     thumbnails: HashMap<usize, Option<egui::TextureHandle>>,
     visible_rows: Option<VisibleRows>,
+    rotation: Rotation,
+    visible_slice: Option<(usize, Range<f32>)>,
 }
 
 impl ContinuousToc {
@@ -108,6 +110,8 @@ impl ContinuousToc {
             awaiting_thumbnail: false,
             thumbnails: HashMap::new(),
             visible_rows: None,
+            rotation: Rotation::default(),
+            visible_slice: None,
         }
     }
 
@@ -115,6 +119,21 @@ impl ContinuousToc {
         self.generation = self.generation.wrapping_add(1);
         self.thumbnails.clear();
         self.visible_rows = None;
+        self.rotation = Rotation::default();
+        self.visible_slice = None;
+    }
+
+    pub(crate) fn update_viewport(
+        &mut self,
+        rotation: Rotation,
+        page: usize,
+        slice: Option<Range<f32>>,
+    ) -> bool {
+        let visible_slice = slice.map(|range| (page, range));
+        let changed = self.visible_slice != visible_slice || self.rotation != rotation;
+        self.visible_slice = visible_slice;
+        self.rotation = rotation;
+        changed
     }
 
     fn poll_thumbnail(&mut self, ctx: &egui::Context) {
@@ -164,7 +183,7 @@ impl ContinuousToc {
         current_page: usize,
         mode: &mut TocMode,
         lang: Language,
-    ) -> Option<usize> {
+    ) -> Option<(usize, f32)> {
         ui.heading(tr(lang, "頁面目錄"));
         ui.horizontal(|ui| {
             ui.selectable_value(mode, TocMode::Thumbnails, tr(lang, "縮圖"));
@@ -204,20 +223,22 @@ impl ContinuousToc {
             for page in rows {
                 let title = display_name(&book.name(page));
                 let selected = page == current_page;
-                let response = match mode {
+                let (response, image) = match mode {
                     TocMode::Thumbnails => self.thumbnail_row(ui, page, selected, &title),
                     TocMode::List => {
                         let label = format!("{}  {title}", page + 1);
-                        ui.add_sized(
+                        let response = ui.add_sized(
                             [ui.available_width().max(0.0), row_height],
                             egui::SelectableLabel::new(selected, label),
-                        )
+                        );
+                        (response, None)
                     }
-                }
-                .on_hover_text(title);
+                };
                 if response.clicked() {
-                    target = Some(page);
+                    let fraction = thumbnail_fraction(image, response.interact_pointer_pos());
+                    target = Some((page, fraction));
                 }
+                response.on_hover_text(title);
             }
             target
         });
@@ -259,7 +280,7 @@ impl ContinuousToc {
         page: usize,
         selected: bool,
         title: &str,
-    ) -> egui::Response {
+    ) -> (egui::Response, Option<egui::Rect>) {
         let (row, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(0.0), THUMB_ROW_HEIGHT),
             egui::Sense::click(),
@@ -291,18 +312,26 @@ impl ContinuousToc {
             egui::pos2(card.center().x, card.top() + 60.0),
             egui::vec2((card.width() - 8.0).max(0.0), 112.0),
         );
-        if let Some(Some(texture)) = self.thumbnails.get(&page) {
-            let size = texture.size_vec2();
+        let image = if let Some(Some(texture)) = self.thumbnails.get(&page) {
+            let size = self.rotation.size(texture.size_vec2());
             let scale = (preview.width() / size.x).min(preview.height() / size.y);
-            painter.image(
+            let image = egui::Rect::from_center_size(preview.center(), size * scale);
+            self.rotation.paint(
+                painter,
                 texture.id(),
-                egui::Rect::from_center_size(preview.center(), size * scale),
+                image,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
             );
+            if selected {
+                if let Some((_, slice)) = self.visible_slice.as_ref().filter(|(i, _)| *i == page) {
+                    paint_visible_slice(painter, image, slice);
+                }
+            }
+            Some(image)
         } else {
             painter.rect_filled(preview, 4.0, theme::CANVAS_READ);
-        }
+            None
+        };
         painter.text(
             egui::pos2(card.center().x, card.bottom() - 10.0),
             egui::Align2::CENTER_CENTER,
@@ -314,8 +343,41 @@ impl ContinuousToc {
                 theme::TEXT_SECONDARY
             },
         );
-        response
+        (response, image)
     }
+}
+
+fn thumbnail_fraction(image: Option<egui::Rect>, pointer: Option<egui::Pos2>) -> f32 {
+    match (image, pointer) {
+        (Some(image), Some(pos)) if image.is_positive() && image.contains(pos) => {
+            (pos.y - image.top()) / image.height()
+        }
+        // Labels, whitespace, list rows and keyboard activation jump to the page start.
+        _ => 0.0,
+    }
+}
+
+fn paint_visible_slice(painter: &egui::Painter, image: egui::Rect, slice: &Range<f32>) {
+    if slice.start <= 0.0 && slice.end >= 1.0 {
+        return;
+    }
+    let top = image.top() + image.height() * slice.start;
+    let bottom = image.top() + image.height() * slice.end;
+    let dim = egui::Color32::from_black_alpha(100);
+    for (start, end) in [(image.top(), top), (bottom, image.bottom())] {
+        if start < end {
+            painter.rect_filled(
+                egui::Rect::from_x_y_ranges(image.x_range(), start..=end),
+                0.0,
+                dim,
+            );
+        }
+    }
+    painter.rect_stroke(
+        egui::Rect::from_x_y_ranges(image.x_range(), top..=bottom),
+        2.0,
+        egui::Stroke::new(2.0_f32, theme::ACCENT_TEXT),
+    );
 }
 
 fn follow_offset(
@@ -345,6 +407,28 @@ fn follow_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_only_requests_an_extra_frame_for_changes() {
+        let mut toc = ContinuousToc::new(egui::Context::default());
+        let rotation = Rotation::default();
+        assert!(toc.update_viewport(rotation, 1, Some(0.0..0.5)));
+        assert!(!toc.update_viewport(rotation, 1, Some(0.0..0.5)));
+        assert!(toc.update_viewport(rotation, 1, Some(0.25..0.75)));
+        assert!(toc.update_viewport(rotation.right(), 1, Some(0.25..0.75)));
+        assert!(!toc.update_viewport(rotation.right(), 1, Some(0.25..0.75)));
+    }
+
+    #[test]
+    fn only_an_image_hit_seeks_inside_the_page() {
+        let image = egui::Rect::from_min_max(egui::pos2(25.0, 8.0), egui::pos2(75.0, 120.0));
+        let click = |x, y| thumbnail_fraction(Some(image), Some(egui::pos2(x, y)));
+        assert_eq!(click(50.0, 92.0), 0.75);
+        assert_eq!(click(50.0, 133.0), 0.0);
+        assert_eq!(click(12.0, 92.0), 0.0);
+        assert_eq!(thumbnail_fraction(Some(image), None), 0.0);
+        assert_eq!(thumbnail_fraction(None, Some(image.center())), 0.0);
+    }
 
     #[test]
     fn toc_reveals_a_page_on_open_or_jump_and_scrolls_only_when_needed() {
