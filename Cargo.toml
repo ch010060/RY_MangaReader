@@ -57,6 +57,8 @@ codegen-units = 1
 strip = true
 
 [patch.crates-io]
+# Omit obsolete QTKit from the macOS static framework list.
+ffmpeg-sys-the-third = { path = "vendor/ffmpeg-sys-the-third" }
 ffmpeg-the-third = { path = "vendor/ffmpeg-the-third" }
 egui-video = { path = "vendor/egui-video" }
 
