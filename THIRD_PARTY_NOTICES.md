@@ -400,7 +400,7 @@ as declared by their package manifests.
 - **ffmpeg-sys-the-third 2.0.0+ffmpeg-7.0**  WTFPL
   - License: `vendor/ffmpeg-sys-the-third/LICENSE`
   - Based on the crates.io package with SHA-256 `a82bfdb0a7925996707f0a7dc37b2f3251ff5a15d26e78c586adb60c240dedc5`.
-  - Local changes omit QTKit from the macOS static framework list, declare detected version flags for Rust's cfg checks and scope two lint exceptions to generated bindings.
+  - Local changes omit QTKit from the macOS static framework list and declare detected version flags for Rust's cfg checks. The bindings treat `AVIndexEntry` as opaque and omit equality derives for structures containing callbacks.
 
 ## 4. Font Materials
 

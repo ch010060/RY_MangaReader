@@ -1056,8 +1056,21 @@ fn main() {
         .allowlist_file(r#".*[/\\]libswresample[/\\].*"#)
         .allowlist_file(r#".*[/\\]libpostproc[/\\].*"#)
         .opaque_type("__mingw_ldbl_type_t")
+        // The reader never accesses index-entry fields. Keep the C layout and
+        // pointer signatures without generating casts for its packed bitfields.
+        .opaque_type("AVIndexEntry")
         .prepend_enum_name(false)
         .derive_eq(true)
+        // Callback addresses do not define equality. Keep derives on value types.
+        .no_partialeq("__sFILE")
+        .no_partialeq("AVClass")
+        .no_partialeq("AVHWDeviceContext")
+        .no_partialeq("AVHWFramesContext")
+        .no_partialeq("AVCodecParser")
+        .no_partialeq("AVIOInterruptCB")
+        .no_partialeq("AVIOContext")
+        .no_partialeq("AVFormatContext")
+        .no_partialeq("AVFilterGraph")
         .size_t_is_usize(true)
         .parse_callbacks(Box::new(Callbacks));
 
