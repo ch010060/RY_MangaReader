@@ -9,7 +9,13 @@
 
 extern crate libc;
 
-include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+// bindgen 0.69 derives equality for callbacks and transmutes bitfield values.
+// Keep its generated API intact and keep these lints active in handwritten code.
+#[allow(unpredictable_function_pointer_comparisons, unnecessary_transmutes)]
+mod bindings {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+pub use bindings::*;
 
 mod avutil;
 pub use crate::avutil::*;

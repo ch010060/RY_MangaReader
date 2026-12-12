@@ -796,8 +796,6 @@ checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
 [[package]]
 name = "ffmpeg-sys-the-third"
 version = "2.0.0+ffmpeg-7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a82bfdb0a7925996707f0a7dc37b2f3251ff5a15d26e78c586adb60c240dedc5"
 dependencies = [
  "bindgen",
  "cc",

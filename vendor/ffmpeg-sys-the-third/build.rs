@@ -900,6 +900,8 @@ fn check_features(include_paths: &[PathBuf]) {
     for &(ffmpeg_version_flag, lavc_version_major, lavc_version_minor) in
         ffmpeg_lavc_versions.iter()
     {
+        // Header detection below enables these cfgs independently of Cargo features.
+        println!(r#"cargo:rustc-check-cfg=cfg(feature, values("{ffmpeg_version_flag}"))"#);
         let search_str = format!(
             "[avcodec_version_greater_than_{lavc_version_major}_{lavc_version_minor}]",
             lavc_version_major = lavc_version_major,
@@ -1017,7 +1019,6 @@ fn main() {
             "Foundation",
             "OpenCL",
             "OpenGL",
-            "QTKit",
             "QuartzCore",
             "Security",
             "VideoDecodeAcceleration",
