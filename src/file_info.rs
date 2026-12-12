@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::theme;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
@@ -51,6 +51,117 @@ pub fn shortcut(event: &egui::Event) -> bool {
             ..
         } if modifiers.is_none()
     )
+}
+
+/// Only the master preference is persisted. The pin lasts for this fullscreen session.
+#[derive(Default)]
+pub(crate) struct ReaderHud {
+    pinned: bool,
+    shown: Option<((usize, usize), f64)>,
+    pointer_idle_since: Option<f64>,
+}
+
+impl ReaderHud {
+    pub(crate) fn reset_page(&mut self) {
+        self.shown = None;
+    }
+
+    pub(crate) fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub(crate) fn cycle_info(&mut self, enabled: &mut bool) {
+        // Auto → pin details → off → auto.
+        let was_pinned = self.pinned;
+        self.pinned = *enabled && !was_pinned;
+        *enabled = !was_pinned;
+        self.reset_page();
+    }
+
+    fn badge(
+        &mut self,
+        now: f64,
+        enabled: bool,
+        pages: Option<(usize, usize)>,
+    ) -> Option<(f32, Duration)> {
+        if !enabled || self.pinned {
+            self.reset_page();
+            return None;
+        }
+        let pages = pages?;
+        if self.shown.map(|v| v.0) != Some(pages) {
+            self.shown = Some((pages, now));
+        }
+        let elapsed = now - self.shown?.1;
+        if elapsed < 1.0 {
+            Some((1.0, Duration::from_secs_f64(1.0 - elapsed)))
+        } else if elapsed < 1.15 {
+            Some((((1.15 - elapsed) / 0.15) as f32, Duration::from_millis(16)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        enabled: bool,
+        pages: Option<(usize, usize)>,
+        count: usize,
+        blocked: bool,
+        toast: bool,
+    ) {
+        let (now, can_hide, moved) = ctx.input(|i| {
+            (
+                i.time,
+                i.focused && !i.pointer.any_down(),
+                i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_released(),
+            )
+        });
+        if blocked || !can_hide {
+            self.pointer_idle_since = None;
+        } else {
+            if moved {
+                self.pointer_idle_since = Some(now);
+            }
+            let idle = now - *self.pointer_idle_since.get_or_insert(now);
+            if idle >= 2.0 {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(2.0 - idle));
+            }
+        }
+        if let (Some((first, last)), Some((opacity, next))) =
+            (pages, self.badge(now, enabled, pages))
+        {
+            ctx.request_repaint_after(next);
+            if !blocked && !toast {
+                let label = if first == last {
+                    format!("{} / {count}", first + 1)
+                } else {
+                    format!("{}–{} / {count}", first + 1, last + 1)
+                };
+                // Size from this page's text. Reusing a floating area's previous
+                // width wraps the label when going from 9 to 10 or 99 to 100.
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("reader-page-number"),
+                ));
+                let color = theme::TEXT_PRIMARY.gamma_multiply(opacity);
+                let text = painter.layout_no_wrap(label, egui::FontId::proportional(14.0), color);
+                let size = text.size() + egui::vec2(32.0, 12.0);
+                let center =
+                    ctx.screen_rect().center_bottom() - egui::vec2(0.0, 24.0 + size.y * 0.5);
+                painter.rect(
+                    egui::Rect::from_center_size(center, size),
+                    size.y * 0.5,
+                    egui::Color32::from_rgba_unmultiplied(14, 16, 20, 230).gamma_multiply(opacity),
+                    egui::Stroke::new(1.0_f32, theme::BORDER_STRONG.gamma_multiply(opacity)),
+                );
+                painter.galley(center - text.size() * 0.5, text, color);
+            }
+        }
+    }
 }
 
 pub struct Overlay<'a> {
@@ -183,6 +294,78 @@ impl Overlay<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_digit_count_keeps_fullscreen_page_numbers_on_one_line() {
+        let ctx = egui::Context::default();
+        let mut hud = ReaderHud::default();
+        for (first, last) in [(8, 8), (9, 9), (99, 100)] {
+            let output = ctx.run(Default::default(), |ctx| {
+                hud.show(ctx, true, Some((first, last)), 120, false, false);
+            });
+            let label = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(&t.galley),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(label.rows.len(), 1);
+        }
+    }
+
+    #[test]
+    fn fullscreen_cursor_reappears_on_motion_and_in_dialogs() {
+        let mut hud = ReaderHud::default();
+        let ctx = egui::Context::default();
+        let mut cursor = |time, x, blocked| {
+            let input = egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::PointerMoved(egui::pos2(x, 40.0))],
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| hud.show(ctx, false, None, 1, blocked, false))
+                .platform_output
+                .cursor_icon
+        };
+        assert_eq!(cursor(0.0, 12.0, false), egui::CursorIcon::Default);
+        assert_eq!(cursor(2.1, 12.0, false), egui::CursorIcon::None);
+        assert_eq!(cursor(2.2, 48.0, false), egui::CursorIcon::Default);
+        assert_eq!(cursor(4.3, 48.0, false), egui::CursorIcon::None);
+        assert_eq!(cursor(4.4, 48.0, true), egui::CursorIcon::Default);
+    }
+
+    #[test]
+    fn page_badge_sleeps_until_fade_then_stops_and_restarts_only_on_a_new_page() {
+        let mut hud = ReaderHud::default();
+        let spread = Some((7, 8));
+        assert_eq!(hud.badge(0.0, true, None), None);
+        assert_eq!(
+            hud.badge(1.0, true, spread),
+            Some((1.0, Duration::from_secs(1)))
+        );
+        assert!((hud.badge(2.075, true, spread).unwrap().0 - 0.5).abs() < 0.001);
+        assert_eq!(hud.badge(2.2, true, spread), None);
+        assert_eq!(hud.badge(9.0, true, spread), None);
+        assert_eq!(hud.badge(10.0, true, Some((9, 9))).unwrap().0, 1.0);
+    }
+
+    #[test]
+    fn no_page_badge_when_info_is_disabled_or_pinned() {
+        let mut hud = ReaderHud::default();
+        let mut enabled = false;
+        assert_eq!(hud.badge(0.0, enabled, Some((0, 0))), None);
+        hud.cycle_info(&mut enabled);
+        assert!(enabled && !hud.pinned());
+        assert!(hud.badge(1.0, enabled, Some((0, 0))).is_some());
+        hud.cycle_info(&mut enabled);
+        assert!(enabled && hud.pinned());
+        assert_eq!(hud.badge(2.0, enabled, Some((1, 1))), None);
+        hud.cycle_info(&mut enabled);
+        assert!(!enabled && !hud.pinned());
+        assert_eq!(hud.badge(3.0, enabled, Some((2, 2))), None);
+    }
 
     #[test]
     fn file_info_defaults_on_and_keeps_an_explicit_off_setting() {

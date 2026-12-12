@@ -4475,6 +4475,7 @@ struct App {
     folder_media_pos: Option<usize>,
     page: usize,
     page_jump: Option<page_jump::PageJump>,
+    reader_hud: file_info::ReaderHud,
     continuous: continuous_reader::ContinuousReader,
     cache: HashMap<usize, Slot>,
     resampler: Resampler,
@@ -4713,6 +4714,7 @@ impl App {
             folder_media_pos: None,
             page: 0,
             page_jump: None,
+            reader_hud: Default::default(),
             continuous: continuous_reader::ContinuousReader::new(ctx.clone()),
             cache: HashMap::new(),
             spread,
@@ -5511,6 +5513,7 @@ impl App {
     fn reset_pages(&mut self) {
         self.cache.clear();
         self.page_gen.fetch_add(1, SeqCst); // 讓背景還在解的舊頁面作廢
+        self.reader_hud.reset_page();
     }
 
     /// 收下背景解碼完成的頁面，在這裡建立貼圖（每幀最多處理 4 頁，避免一次卡太久）
@@ -7492,7 +7495,11 @@ impl eframe::App for App {
             && !typing_in_text
             && ctx.input(|i| i.events.iter().any(file_info::shortcut))
         {
-            show_file_info = !show_file_info;
+            if self.fullscreen && can_jump_to_page {
+                self.reader_hud.cycle_info(&mut show_file_info);
+            } else {
+                show_file_info = !show_file_info;
+            }
         }
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
@@ -8905,7 +8912,13 @@ impl eframe::App for App {
         if !continuous {
             self.resampler.prepare(ctx, resampling, &frames);
         }
-        let show_file_info = self.fullscreen && show_file_info;
+        let fullscreen_reader = self.fullscreen && can_jump_to_page;
+        if !fullscreen_reader {
+            self.reader_hud = Default::default();
+        }
+        let show_file_info = self.fullscreen
+            && show_file_info
+            && (self.video_player.is_some() || self.reader_hud.pinned());
 
         let mut video_panicked = false; // [video-safety]
         let mut continuous_failed = false;
@@ -9191,6 +9204,23 @@ impl eframe::App for App {
                 }
             });
 
+        if fullscreen_reader {
+            let page = if continuous {
+                Some((self.page, self.page))
+            } else {
+                vis.first().copied().zip(vis.last().copied())
+            };
+            let ready =
+                page.filter(|(first, _)| presented.contains(first) && (continuous || !pending));
+            self.reader_hud.show(
+                ctx,
+                self.state.shows_file_info(),
+                ready,
+                len,
+                overlay_blocks_input,
+                toast_notice.is_some(),
+            );
+        }
         if let Some(dialog) = &mut self.page_jump {
             let outcome = dialog.show(ctx, len, lang);
             if let page_jump::Outcome::Jump(page) = outcome {
