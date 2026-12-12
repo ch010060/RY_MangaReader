@@ -275,7 +275,7 @@ impl App {
                     break;
                 }
                 if !self.cache.contains_key(&page) {
-                    self.request_page(page);
+                    self.request_page(page, visible.contains(&page));
                     available -= 1;
                 }
             }

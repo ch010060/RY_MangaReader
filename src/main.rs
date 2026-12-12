@@ -633,6 +633,7 @@ enum PageSource {
 }
 
 struct PageJob {
+    foreground: bool,
     gen: u64,
     index: usize,
     request: u64,
@@ -707,7 +708,7 @@ fn render_pdf_page(
 
 #[cfg(test)]
 fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
-    load_wanted_page(source, &work_gate::Gate::default(), &|| true).unwrap()
+    load_wanted_page(source, &work_gate::Gate::default(), true, &|| true).unwrap()
 }
 
 // Only small, single-frame JPEGs and PNGs get the higher concurrency limit.
@@ -734,10 +735,11 @@ fn large_page(bytes: &[u8]) -> bool {
 fn load_wanted_page(
     source: PageSource,
     decoders: &work_gate::Gate,
+    foreground: bool,
     wanted: &dyn Fn() -> bool,
 ) -> Option<Result<DecodedPage, String>> {
     if let PageSource::PdfPage { pdf, index } = source {
-        let _permit = decoders.enter(2, true, wanted)?;
+        let _permit = decoders.enter(2, foreground, wanted)?;
         return Some(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_pdf_page(&pdf, index, MAX_TEXTURE_SIDE)
@@ -753,7 +755,9 @@ fn load_wanted_page(
         );
     }
     let result = match source {
-        PageSource::Stream(page) => page.read_prioritized(true, wanted)?.map(|v| (v, None)),
+        PageSource::Stream(page) => page
+            .read_prioritized(foreground, wanted)?
+            .map(|v| (v, None)),
         other => load_page_bytes(other),
     };
     let (bytes, modified) = match result {
@@ -762,7 +766,7 @@ fn load_wanted_page(
     };
     let _permit = decoders.enter(
         reader_budget::decode_workers(large_page(&bytes)),
-        true,
+        foreground,
         wanted,
     )?;
     Some(safe_decode_page(&bytes).map(|mut page| {
@@ -824,9 +828,9 @@ fn spawn_page_workers(
                 || job.gen == gen.load(SeqCst) && page_work.lock().unwrap().contains(&job.index);
             // Acknowledge skipped requests so a quick jump back can load them again.
             let page = readers
-                .enter(reader_budget::page_workers(), true, &wanted)
+                .enter(reader_budget::page_workers(), job.foreground, &wanted)
                 .and_then(|_slot| {
-                    load_wanted_page(job.source, &decoders, &wanted)
+                    load_wanted_page(job.source, &decoders, job.foreground, &wanted)
                         .filter(|_| wanted())
                         .map(|result| {
                             result.map(|mut page| {
@@ -5804,7 +5808,7 @@ impl App {
     }
 
     /// 要求載入某一頁：讀檔與解碼都在背景執行緒進行
-    fn request_page(&mut self, i: usize) {
+    fn request_page(&mut self, i: usize, foreground: bool) {
         if self.cache.contains_key(&i) {
             return;
         }
@@ -5816,6 +5820,7 @@ impl App {
             Some(b) => match b.page_source(i, self.book_path.as_deref()) {
                 Ok(source) => {
                     let job = PageJob {
+                        foreground,
                         gen,
                         index: i,
                         request,
@@ -5878,10 +5883,11 @@ impl App {
         self.current_pages()
     }
 
-    fn awaiting_pixels(&self, pages: &[usize]) -> bool {
-        pages
-            .iter()
-            .any(|p| matches!(self.cache.get(p), None | Some(Slot::Pending(_))))
+    fn awaiting_visible_pages(&self, pages: &[usize]) -> bool {
+        (self.spread && self.spread_layout.waiting_for(self.page))
+            || pages
+                .iter()
+                .any(|p| matches!(self.cache.get(p), None | Some(Slot::Pending(_))))
     }
 
     fn visible_pages(&mut self, ctx: &egui::Context) -> Vec<usize> {
@@ -5890,14 +5896,16 @@ impl App {
             if let (Some(&first), Some(&last)) = (pages.first(), pages.last()) {
                 // Limit pending work to the new spread until its pixels are
                 // ready. Workers can then skip superseded jobs in the FIFO.
-                let waiting = self.awaiting_pixels(&pages);
+                let waiting = self.awaiting_visible_pages(&pages);
                 // Avoid a deep speculative queue for animations and large textures.
-                let large = pages.iter().any(|i| matches!(self.cache.get(i),Some(Slot::Ready(p)) if p.bytes >= 32 << 20 || p.frames.len()>1));
+                let large = pages.iter().any(|i| {
+                    matches!(self.cache.get(i), Some(Slot::Ready(p)) if p.bytes >= 32 << 20 || p.frames.len() > 1)
+                });
                 let workers = reader_budget::decode_workers(large);
                 *self.page_work.lock().unwrap() = paged_work(first, last, waiting, workers);
             }
             for &page in &pages {
-                self.request_page(page);
+                self.request_page(page, true);
             }
             // A header probe can be inconclusive. Keep a jump's exact target
             // until its preceding candidate has actually been decoded.
@@ -8005,14 +8013,16 @@ impl eframe::App for App {
         // 快取用量已經偏高（超過預算的 60%）時不預先讀取，避免「剛丟掉又重新解碼」來回打轉。
         if !continuous_before {
             if let (Some(&first), Some(&last)) = (vis.first(), vis.last()) {
-                if !self.awaiting_pixels(&vis) && self.cache_bytes() < MAX_CACHE_BYTES / 5 * 3 {
+                if !self.awaiting_visible_pages(&vis)
+                    && self.cache_bytes() < MAX_CACHE_BYTES / 5 * 3
+                {
                     let len = self.book_len();
                     let end = self.page_work.lock().unwrap().end.min(len);
                     for i in (last + 1)..end {
-                        self.request_page(i);
+                        self.request_page(i, false);
                     }
                     if first > 0 {
-                        self.request_page(first - 1);
+                        self.request_page(first - 1, false);
                     }
                 }
             }

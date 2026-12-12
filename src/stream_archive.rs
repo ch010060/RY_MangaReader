@@ -109,7 +109,7 @@ struct Demand {
 }
 
 impl Progress {
-    fn take_next(&mut self) -> Option<(usize, bool)> {
+    fn take_next(&mut self) -> Option<usize> {
         if self.pending.is_empty() {
             return None;
         }
@@ -120,7 +120,7 @@ impl Progress {
             .unwrap_or(0);
         let job = self.pending.remove(i);
         self.started.insert(job.group);
-        Some((job.group, job.foreground > 0))
+        Some(job.group)
     }
 
     // A waiter may move away before a producer starts. Only remove the
@@ -227,21 +227,25 @@ fn build(source: Source, backend: Backend, mut items: Vec<Item>) -> Result<Book,
                         break;
                     }
                     let solid = reader.solid.as_ref().unwrap();
-                    let next = solid.state.lock().unwrap().take_next();
-                    let Some((group, foreground)) = next else {
+                    // A producer can wait behind another solid block or a
+                    // direct read. Leave demands cancellable until admitted.
+                    let foreground = solid
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pending
+                        .iter()
+                        .any(|d| d.foreground > 0);
+                    let Some(_permit) =
+                        reader.seven_gate.enter(reader.workers(), foreground, &|| {
+                            !reader.cancel.load(SeqCst)
+                                && !solid.state.lock().unwrap().pending.is_empty()
+                        })
+                    else {
                         continue;
                     };
-                    let _permit = if matches!(reader.backend, Backend::Seven(_)) {
-                        let Some(permit) =
-                            reader.seven_gate.enter(reader.workers(), foreground, &|| {
-                                !reader.cancel.load(SeqCst)
-                            })
-                        else {
-                            break;
-                        };
-                        Some(permit)
-                    } else {
-                        None
+                    let Some(group) = solid.state.lock().unwrap().take_next() else {
+                        continue;
                     };
                     if let Err(error) =
                         reader.decode(group, &mut |ordinal, bytes| solid.publish(ordinal, bytes))
@@ -458,15 +462,17 @@ impl Solid {
             None
         };
         drop(state);
-        let location = self.append(&bytes)?;
-        self.state.lock().unwrap().ready.insert(ordinal, location);
-        self.changed.notify_all();
         if let Some((i, Location::Memory(old))) = spill {
-            let disk = self.append(&old)?;
+            let disk = self.append(&old).inspect_err(|_| {
+                self.state.lock().unwrap().resident.push(i);
+            })?;
             let mut state = self.state.lock().unwrap();
             state.ready.insert(i, disk);
             state.used -= old.capacity();
         }
+        let location = self.append(&bytes)?;
+        self.state.lock().unwrap().ready.insert(ordinal, location);
+        self.changed.notify_all();
         Ok(())
     }
 
@@ -552,8 +558,8 @@ fn foreground_blocks_overtake_probes_and_cancelled_waiters_dont_poison_the_book(
     ];
     state.withdraw(2, true);
     state.withdraw(4, false);
-    assert_eq!(state.take_next(), Some((3, true)));
-    assert_eq!(state.take_next(), Some((2, false)));
+    assert_eq!(state.take_next(), Some(3));
+    assert_eq!(state.take_next(), Some(2));
     assert!(state.take_next().is_none());
     assert!(!state.started.contains(&4));
 }
@@ -623,4 +629,22 @@ fn stale_solid_wait_withdraws_demand_without_marking_book_failed() {
     let solid = reader.0.solid.as_ref().unwrap();
     assert!(solid.state.lock().unwrap().pending.is_empty());
     assert!(reader.healthy());
+}
+
+#[test]
+fn failed_spill_keeps_old_page_tracked_and_new_page_unpublished() {
+    let read_only = tempfile::NamedTempFile::new().unwrap();
+    let solid = Solid {
+        queue: mpsc::channel().0,
+        file: Mutex::new(Some(File::open(read_only.path()).unwrap())),
+        state: Mutex::default(),
+        changed: Condvar::new(),
+    };
+    solid.store(1, vec![1; 8], 8).unwrap();
+    assert!(solid.store(2, vec![2; 8], 0).is_err());
+    let state = solid.state.lock().unwrap();
+    assert_eq!(state.resident, [1]);
+    assert_eq!(state.used, 8);
+    assert!(matches!(state.ready.get(&1), Some(Location::Memory(_))));
+    assert!(!state.ready.contains_key(&2));
 }
