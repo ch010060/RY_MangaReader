@@ -7,13 +7,13 @@ pub fn is_jpeg_xl(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\xff\x0a") || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
 }
 
-pub fn decode(mut input: &[u8]) -> Result<(DynamicImage, bool), String> {
+fn parse_header(mut input: &[u8]) -> Result<(JxlImage, &[u8]), String> {
     let mut decoder = JxlImage::builder()
         .alloc_tracker(AllocTracker::with_limit(MAX_DECODE_ALLOC as usize))
         .build_uninit();
 
     // Read the header first so large images can be rejected before feeding the full payload.
-    let mut image = loop {
+    let image = loop {
         let chunk = &input[..input.len().min(4096)];
         let consumed = decoder
             .feed_bytes(chunk)
@@ -35,6 +35,17 @@ pub fn decode(mut input: &[u8]) -> Result<(DynamicImage, bool), String> {
         return Err(format!("圖片尺寸過大（{width}×{height}），已略過"));
     }
 
+    Ok((image, input))
+}
+
+pub(super) fn dimensions(input: &[u8]) -> Option<(u32, u32)> {
+    let (image, _) = parse_header(input).ok()?;
+    Some((image.width(), image.height()))
+}
+
+pub fn decode(input: &[u8]) -> Result<(DynamicImage, bool), String> {
+    let (mut image, mut input) = parse_header(input)?;
+    let (width, height) = (image.width(), image.height());
     let preview_only = image.image_header().metadata.animation.is_some();
     while !input.is_empty() && !image.is_loading_done() {
         if preview_only && image.num_loaded_keyframes() > 0 {

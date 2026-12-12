@@ -16,22 +16,25 @@ pub(super) fn is_avif(bytes: &[u8]) -> bool {
     unsafe { avif::avifPeekCompatibleFileType(&input) != 0 }
 }
 
-struct Decoder(NonNull<avif::avifDecoder>);
+struct Decoder<'a>(
+    NonNull<avif::avifDecoder>,
+    std::marker::PhantomData<&'a [u8]>,
+);
 
-impl Drop for Decoder {
+impl Drop for Decoder<'_> {
     fn drop(&mut self) {
         // SAFETY: This guard exclusively owns the decoder returned by libavif.
         unsafe { avif::avifDecoderDestroy(self.0.as_ptr()) }
     }
 }
 
-pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<image::DynamicImage, String> {
-    // SAFETY: The decoder guard owns the C allocation and its decoded image. The
-    // input outlives the decoder, and RGB conversion borrows a sized Rust buffer.
-    let (pixels, width, height, crop, rotation, mirror) = unsafe {
+fn parse(bytes: &[u8], source_len: u64, max_pixels: u64) -> Result<Decoder<'_>, String> {
+    // SAFETY: The guard owns the C allocation and keeps the input borrowed.
+    unsafe {
         let decoder = Decoder(
             NonNull::new(avif::avifDecoderCreate())
                 .ok_or_else(|| "無法配置 AVIF 解碼器".to_string())?,
+            std::marker::PhantomData,
         );
         let ptr = decoder.0.as_ptr();
         (*ptr).imageDimensionLimit = MAX_DECODE_SIDE;
@@ -42,61 +45,100 @@ pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<image::DynamicImag
 
         let mut result = avif::avifDecoderSetIOMemory(ptr, bytes.as_ptr(), bytes.len());
         if result == avif::AVIF_RESULT_OK {
+            // A header probe only has the prefix. libavif checks the declared
+            // item lengths against sizeHint, but its memory reader separately
+            // clamps every read to bytes.len().
+            (*(*ptr).io).sizeHint = source_len;
             result = avif::avifDecoderParse(ptr);
-        }
-        if result == avif::AVIF_RESULT_OK {
-            result = avif::avifDecoderNextImage(ptr);
         }
         if result != avif::AVIF_RESULT_OK {
             return Err(format!("無法解碼 AVIF（libavif 錯誤 {result}）"));
         }
+        Ok(decoder)
+    }
+}
 
-        let decoded = (*ptr)
-            .image
-            .as_ref()
-            .ok_or_else(|| "AVIF 未包含圖片".to_string())?;
-        let (width, height) = (decoded.width, decoded.height);
-        let pixel_count = u64::from(width) * u64::from(height);
-        if pixel_count == 0
-            || width > MAX_DECODE_SIDE
-            || height > MAX_DECODE_SIDE
-            || pixel_count > max_pixels
-            || pixel_count > MAX_DECODE_ALLOC / 4
-        {
-            return Err(format!("AVIF 圖片尺寸過大（{width}×{height}），已略過"));
-        }
-        let mut crop = avif::avifCropRect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        let flags = decoded.transformFlags;
-        if flags & avif::AVIF_TRANSFORM_CLAP != 0 {
-            let valid = avif::avifCropRectFromCleanApertureBox(
+fn presentation(
+    decoded: &avif::avifImage,
+    max_pixels: u64,
+) -> Result<(avif::avifCropRect, u8, Option<u8>), String> {
+    let (width, height) = (decoded.width, decoded.height);
+    let pixel_count = u64::from(width) * u64::from(height);
+    if pixel_count == 0
+        || width > MAX_DECODE_SIDE
+        || height > MAX_DECODE_SIDE
+        || pixel_count > max_pixels
+        || pixel_count > MAX_DECODE_ALLOC / 4
+    {
+        return Err(format!("AVIF 圖片尺寸過大（{width}×{height}），已略過"));
+    }
+    let mut crop = avif::avifCropRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let flags = decoded.transformFlags;
+    if flags & avif::AVIF_TRANSFORM_CLAP != 0 {
+        // SAFETY: All inputs and outputs live throughout this call.
+        let valid = unsafe {
+            avif::avifCropRectFromCleanApertureBox(
                 &mut crop,
                 &decoded.clap,
                 width,
                 height,
                 &mut avif::avifDiagnostics::default(),
-            );
-            if valid == 0
-                || crop.width == 0
-                || crop.height == 0
-                || crop.width > width
-                || crop.height > height
-                || crop.x > width - crop.width
-                || crop.y > height - crop.height
-            {
-                return Err("AVIF 裁切範圍無效".to_string());
-            }
-        }
-        let rotation = if flags & avif::AVIF_TRANSFORM_IROT != 0 {
-            decoded.irot.angle
-        } else {
-            0
+            )
         };
-        let mirror = (flags & avif::AVIF_TRANSFORM_IMIR != 0).then_some(decoded.imir.axis);
+        if valid == 0
+            || crop.width == 0
+            || crop.height == 0
+            || crop.width > width
+            || crop.height > height
+            || crop.x > width - crop.width
+            || crop.y > height - crop.height
+        {
+            return Err("AVIF 裁切範圍無效".to_string());
+        }
+    }
+    let rotation = if flags & avif::AVIF_TRANSFORM_IROT != 0 {
+        decoded.irot.angle
+    } else {
+        0
+    };
+    let mirror = (flags & avif::AVIF_TRANSFORM_IMIR != 0).then_some(decoded.imir.axis);
+    Ok((crop, rotation, mirror))
+}
+
+pub(super) fn dimensions(bytes: &[u8], source_len: u64) -> Option<(u32, u32)> {
+    let decoder = parse(bytes, source_len, crate::MAX_DECODE_PIXELS).ok()?;
+    // SAFETY: After parsing the decoder owns the image metadata until drop.
+    let image = unsafe { decoder.0.as_ref().image.as_ref()? };
+    let (crop, rotation, _) = presentation(image, crate::MAX_DECODE_PIXELS).ok()?;
+    Some(if rotation == 1 || rotation == 3 {
+        (crop.height, crop.width)
+    } else {
+        (crop.width, crop.height)
+    })
+}
+
+pub(super) fn decode(bytes: &[u8], max_pixels: u64) -> Result<image::DynamicImage, String> {
+    // SAFETY: The decoder guard owns the C allocation and its decoded image. The
+    // input outlives the decoder, and RGB conversion borrows a sized Rust buffer.
+    let (pixels, width, height, crop, rotation, mirror) = unsafe {
+        let decoder = parse(bytes, bytes.len() as u64, max_pixels)?;
+        let ptr = decoder.0.as_ptr();
+        let result = avif::avifDecoderNextImage(ptr);
+        if result != avif::AVIF_RESULT_OK {
+            return Err(format!("無法解碼 AVIF（libavif 錯誤 {result}）"));
+        }
+        let decoded = (*ptr)
+            .image
+            .as_ref()
+            .ok_or_else(|| "AVIF 未包含圖片".to_string())?;
+        let (crop, rotation, mirror) = presentation(decoded, max_pixels)?;
+        let (width, height) = (decoded.width, decoded.height);
+        let pixel_count = u64::from(width) * u64::from(height);
 
         let mut pixels = allocate_pixels((pixel_count * 4) as usize)?;
         let mut rgb = avif::avifRGBImage::default();
