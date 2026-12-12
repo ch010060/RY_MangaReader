@@ -4,9 +4,11 @@
 
 //! Keep logical page order separate from physical decompression order. A
 //! single-image block goes directly to the requesting page worker. Shared
-//! blocks get one producer per book and a seekable, anonymous temporary file.
+//! blocks have one producer each, with a shared concurrency and storage budget.
 
-use crate::{natural_cmp, rar_backend, seven_backend, ArcKind, Book};
+use crate::{
+    natural_cmp, rar_backend, reader_budget, seven_backend, work_gate::Gate, ArcKind, Book,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -74,11 +76,11 @@ struct Shared {
     failed: AtomicBool,
     // Do not allocate several large LZMA dictionaries for concurrent TOC,
     // scrub, lookahead and full-size page requests.
-    seven_gate: Mutex<()>,
+    seven_gate: Gate,
 }
 
 struct Solid {
-    queue: mpsc::Sender<usize>,
+    queue: mpsc::Sender<()>,
     file: Mutex<File>,
     state: Mutex<Progress>,
     changed: Condvar,
@@ -86,9 +88,45 @@ struct Solid {
 
 #[derive(Default)]
 struct Progress {
-    requested: HashSet<usize>,
+    started: HashSet<usize>,
+    pending: Vec<Demand>,
     ready: HashMap<usize, (u64, usize)>,
     errors: HashMap<usize, String>,
+}
+
+struct Demand {
+    group: usize,
+    waiters: usize,
+    foreground: usize,
+}
+
+impl Progress {
+    fn take_next(&mut self) -> Option<(usize, bool)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let i = self
+            .pending
+            .iter()
+            .position(|job| job.foreground > 0)
+            .unwrap_or(0);
+        let job = self.pending.remove(i);
+        self.started.insert(job.group);
+        Some((job.group, job.foreground > 0))
+    }
+
+    // A waiter may move away before a producer starts. Only remove the
+    // queued block if no other page, preview or layout scan still wants it.
+    fn withdraw(&mut self, group: usize, foreground: bool) {
+        if let Some(i) = self.pending.iter().position(|job| job.group == group) {
+            let demand = &mut self.pending[i];
+            demand.waiters -= 1;
+            demand.foreground -= usize::from(foreground);
+            if demand.waiters == 0 {
+                self.pending.remove(i);
+            }
+        }
+    }
 }
 
 pub(super) fn open(
@@ -154,19 +192,49 @@ fn build(source: Source, backend: Backend, mut items: Vec<Item>) -> Result<Book,
         solid,
         cancel: AtomicBool::new(false),
         failed: AtomicBool::new(false),
-        seven_gate: Mutex::new(()),
+        seven_gate: Gate::default(),
     });
-    if shared.solid.is_some() {
+    // Idle producers do not allocate a dictionary. Admission is evaluated
+    // at the start of each block so memory headroom can recover mid-book.
+    let workers = if matches!(shared.backend, Backend::Seven(_)) {
+        2
+    } else {
+        1
+    };
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..workers.min(shared.groups.values().filter(|g| g.len() > 1).count()) {
+        let rx = rx.clone();
         let weak = Arc::downgrade(&shared);
         std::thread::Builder::new()
             .name("solid-archive".into())
             .spawn(move || {
-                while let Ok(group) = rx.recv() {
+                loop {
+                    // Do not hold the receiver lock while decompressing.
+                    let signal = rx.lock().unwrap().recv();
+                    if signal.is_err() {
+                        break;
+                    }
                     let Some(reader) = weak.upgrade() else { break };
                     if reader.cancel.load(SeqCst) {
                         break;
                     }
                     let solid = reader.solid.as_ref().unwrap();
+                    let next = solid.state.lock().unwrap().take_next();
+                    let Some((group, foreground)) = next else {
+                        continue;
+                    };
+                    let _permit = if matches!(reader.backend, Backend::Seven(_)) {
+                        let Some(permit) =
+                            reader.seven_gate.enter(reader.workers(), foreground, &|| {
+                                !reader.cancel.load(SeqCst)
+                            })
+                        else {
+                            break;
+                        };
+                        Some(permit)
+                    } else {
+                        None
+                    };
                     if let Err(error) =
                         reader.decode(group, &mut |ordinal, bytes| solid.publish(ordinal, bytes))
                     {
@@ -218,6 +286,13 @@ impl Drop for Reader {
 }
 
 impl Shared {
+    fn workers(&self) -> usize {
+        match &self.backend {
+            Backend::Rar => 1,
+            Backend::Seven(index) => reader_budget::seven_workers(index.small_blocks),
+        }
+    }
+
     fn decode(
         &self,
         group: usize,
@@ -241,8 +316,6 @@ impl Shared {
                 emit(ordinal, bytes)
             }
         };
-        let _gate =
-            matches!(self.backend, Backend::Seven(_)).then(|| self.seven_gate.lock().unwrap());
         if self.cancel.load(SeqCst) {
             return Err("已取消".into());
         }
@@ -263,9 +336,58 @@ impl Shared {
 }
 
 impl Page {
-    pub(super) fn read(self) -> Result<Vec<u8>, String> {
+    pub(super) fn rar_entry(&self) -> Option<(usize, u64)> {
+        let reader = self.reader.upgrade()?;
+        let entries = &reader.groups[&self.group];
+        (matches!(reader.backend, Backend::Rar) && entries.len() == 1).then(|| entries[0])
+    }
+
+    pub(super) fn with_source<T>(
+        &self,
+        f: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
         let reader = self.reader.upgrade().ok_or("已取消")?;
+        reader.source.check()?;
+        let result = f(&reader.source.path);
+        reader.source.check()?;
+        result
+    }
+
+    pub(super) fn parallel_probe(&self) -> bool {
+        self.reader
+            .upgrade()
+            .is_some_and(|r| r.workers() > 1 && r.groups[&self.group].len() == 1)
+    }
+
+    pub(super) fn read(self) -> Result<Vec<u8>, String> {
+        self.read_while(&|| true)
+            .unwrap_or_else(|| Err("已取消".into()))
+    }
+
+    pub(super) fn read_while(self, wanted: &dyn Fn() -> bool) -> Option<Result<Vec<u8>, String>> {
+        self.read_prioritized(false, wanted)
+    }
+
+    pub(super) fn read_prioritized(
+        self,
+        foreground: bool,
+        wanted: &dyn Fn() -> bool,
+    ) -> Option<Result<Vec<u8>, String>> {
+        let reader = self.reader.upgrade()?;
+        let current = || !reader.cancel.load(SeqCst) && wanted();
+        if !current() {
+            return None;
+        }
         let result = if reader.groups[&self.group].len() == 1 {
+            let _permit = if matches!(reader.backend, Backend::Seven(_)) {
+                Some(
+                    reader
+                        .seven_gate
+                        .enter(reader.workers(), foreground, &current)?,
+                )
+            } else {
+                None
+            };
             let mut data = None;
             reader
                 .decode(self.group, &mut |_, bytes| {
@@ -274,16 +396,18 @@ impl Page {
                 })
                 .and_then(|()| data.ok_or_else(|| "壓縮檔內容不完整".into()))
         } else {
-            reader
-                .solid
-                .as_ref()
-                .unwrap()
-                .read(&reader, self.group, self.ordinal)
+            reader.solid.as_ref().unwrap().read(
+                &reader,
+                self.group,
+                self.ordinal,
+                foreground,
+                &current,
+            )?
         };
         if result.is_err() {
             reader.failed.store(true, SeqCst);
         }
-        result
+        Some(result)
     }
 }
 
@@ -305,25 +429,52 @@ impl Solid {
         Ok(())
     }
 
-    fn read(&self, reader: &Shared, group: usize, ordinal: usize) -> Result<Vec<u8>, String> {
+    fn read(
+        &self,
+        reader: &Shared,
+        group: usize,
+        ordinal: usize,
+        foreground: bool,
+        current: &dyn Fn() -> bool,
+    ) -> Option<Result<Vec<u8>, String>> {
         let mut state = self.state.lock().unwrap();
-        if state.requested.insert(group) {
-            self.queue.send(group).map_err(|e| e.to_string())?;
+        if !state.started.contains(&group) {
+            if let Some(demand) = state.pending.iter_mut().find(|d| d.group == group) {
+                demand.waiters += 1;
+                demand.foreground += usize::from(foreground);
+            } else {
+                if self.queue.send(()).is_err() {
+                    return Some(Err("背景解壓執行緒已停止".into()));
+                }
+                state.pending.push(Demand {
+                    group,
+                    waiters: 1,
+                    foreground: usize::from(foreground),
+                });
+            }
         }
-        let (offset, size) = loop {
-            if reader.cancel.load(SeqCst) {
-                return Err("已取消".into());
+        let location = loop {
+            if !current() {
+                state.withdraw(group, foreground);
+                return None;
             }
             if let Some(err) = state.errors.get(&group) {
-                return Err(err.clone());
+                return Some(Err(err.clone()));
             }
-            if let Some(&location) = state.ready.get(&ordinal) {
-                break location;
+            if let Some(location) = state.ready.get(&ordinal) {
+                break location.clone();
             }
-            state = self.changed.wait(state).unwrap();
+            state = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(10))
+                .unwrap()
+                .0;
         };
         drop(state);
-        reader.source.check()?;
+        Some(reader.source.check().and_then(|()| self.load(location)))
+    }
+
+    fn load(&self, (offset, size): (u64, usize)) -> Result<Vec<u8>, String> {
         let mut data = vec![0; size];
         let mut file = self.file.lock().unwrap();
         file.seek(SeekFrom::Start(offset))
@@ -331,4 +482,32 @@ impl Solid {
         file.read_exact(&mut data).map_err(|e| e.to_string())?;
         Ok(data)
     }
+}
+
+#[test]
+fn foreground_blocks_overtake_probes_and_cancelled_waiters_dont_poison_the_book() {
+    let mut state = Progress::default();
+    state.pending = vec![
+        Demand {
+            group: 2,
+            waiters: 2,
+            foreground: 1,
+        },
+        Demand {
+            group: 3,
+            waiters: 1,
+            foreground: 1,
+        },
+        Demand {
+            group: 4,
+            waiters: 1,
+            foreground: 0,
+        },
+    ];
+    state.withdraw(2, true);
+    state.withdraw(4, false);
+    assert_eq!(state.take_next(), Some((3, true)));
+    assert_eq!(state.take_next(), Some((2, false)));
+    assert!(state.take_next().is_none());
+    assert!(!state.started.contains(&4));
 }
