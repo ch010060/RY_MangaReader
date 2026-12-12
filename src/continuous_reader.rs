@@ -7,7 +7,7 @@ use super::continuous_toc::{ContinuousToc, TocMode};
 use super::{
     apply_page_scrollbar_style, display_name, localize_message, paint_pages, restore_ui_style,
     theme, tr, App, Nav, Overlay, PagePaintOptions, PaintPage, Playback, Rotation, Slot,
-    MAX_CACHE_BYTES, PAGE_DECODE_WORKERS,
+    MAX_CACHE_BYTES,
 };
 use eframe::egui;
 use std::time::Duration;
@@ -260,7 +260,9 @@ impl App {
                 .values()
                 .filter(|slot| matches!(slot, Slot::Pending(_)))
                 .count();
-            let mut available = (PAGE_DECODE_WORKERS * 2).saturating_sub(pending);
+            let mut available = super::reader_budget::page_workers()
+                .max(4)
+                .saturating_sub(pending);
             let prefetch = (self.cache_bytes() < MAX_CACHE_BYTES * 3 / 5)
                 .then_some((visible.end..load_range.end).chain(load_range.start..visible.start));
             let priority = visible.contains(&self.page).then_some(self.page);
