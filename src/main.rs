@@ -25,6 +25,7 @@ mod continuous_toc;
 mod file_info;
 mod icons;
 mod image_display;
+mod jpeg_thumb;
 mod jpeg_xl;
 mod page_jump;
 mod page_scrub;
@@ -239,6 +240,31 @@ struct DecodedPicture {
     preview_only: bool,
 }
 
+fn limited_decoder(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> Result<impl image::ImageDecoder + '_, String> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+        return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|error| error.to_string())?;
+    decoder
+        .set_limits(limits)
+        .map_err(|error| error.to_string())?;
+    Ok(decoder)
+}
+
 /// 自動判斷圖片格式並解碼，同時限制圖片尺寸與記憶體用量。
 fn decode_dynamic(bytes: &[u8]) -> Result<DecodedPicture, String> {
     use image::{ImageDecoder, ImageFormat};
@@ -259,23 +285,7 @@ fn decode_dynamic(bytes: &[u8]) -> Result<DecodedPicture, String> {
         });
     }
     let format = image::guess_format(bytes).map_err(|error| error.to_string())?;
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
-    let (w, h) = decoder.dimensions();
-    if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
-        return Err(format!("圖片尺寸過大（{w}×{h}），已略過"));
-    }
-    limits
-        .reserve(decoder.total_bytes())
-        .map_err(|error| error.to_string())?;
-    decoder
-        .set_limits(limits)
-        .map_err(|error| error.to_string())?;
+    let mut decoder = limited_decoder(bytes, format)?;
     let preview_only = format == ImageFormat::Tiff
         && tiff::decoder::Decoder::new(std::io::Cursor::new(bytes))
             .map_or(true, |decoder| decoder.more_images());
@@ -2372,7 +2382,17 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
             None => return None,
         }
     };
-    decode_dynamic(&bytes)
+    image_thumbnail(&bytes)
+}
+
+fn image_thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
+    if let Some(thumb) = jpeg_thumb::decode(bytes) {
+        return Some(egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width() as usize, thumb.height() as usize],
+            thumb.as_raw(),
+        ));
+    }
+    decode_dynamic(bytes)
         .ok()
         .map(|picture| thumbnail_color(picture.image))
 }

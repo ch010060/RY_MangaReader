@@ -10,8 +10,8 @@ use std::{
 };
 
 use super::{
-    decode_dynamic, display_name, egui, load_page_bytes, render_pdf_page, theme, thumbnail_color,
-    tr, Book, Language, PageSource, Rotation, THUMB_GEN_SIDE,
+    display_name, egui, image_thumbnail, load_page_bytes, render_pdf_page, theme, tr, Book,
+    Language, PageSource, Rotation, THUMB_GEN_SIDE,
 };
 
 const THUMB_ROW_HEIGHT: f32 = 142.0;
@@ -57,9 +57,7 @@ pub(crate) fn decode_thumbnail(source: PageSource) -> Option<egui::ColorImage> {
         PageSource::PdfPage { pdf, index } => render_pdf_page(&pdf, index, THUMB_GEN_SIDE).ok(),
         image_source => {
             let (bytes, _) = load_page_bytes(image_source).ok()?;
-            decode_dynamic(&bytes)
-                .ok()
-                .map(|picture| thumbnail_color(picture.image))
+            image_thumbnail(&bytes)
         }
     }
 }

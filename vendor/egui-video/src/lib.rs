@@ -1719,20 +1719,14 @@ impl Streamer for VideoStreamer {
         true
     }
     fn process_frame(&mut self, frame: Self::Frame) -> Result<Self::ProcessedFrame> {
-        let mut rgb_frame = Video::empty();
-        let mut scaler = Context::get(
-            frame.format(),
-            frame.width(),
-            frame.height(),
-            Pixel::RGB24,
-            frame.width(),
-            frame.height(),
-            Flags::BILINEAR,
-        )?;
-        scaler.run(&frame, &mut rgb_frame)?;
-
+        // Playback and seeking can run on different threads. Keep each non-Send
+        // swscale context and its scratch frame local to the worker using it.
+        thread_local! {
+            static CONVERTER: std::cell::RefCell<Option<FrameConverter>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let image = CONVERTER.with_borrow_mut(|cache| convert_frame(cache, &frame))?;
         let timestamp_ms = self.next_frame_timestamp_ms(&frame);
-        let image = video_frame_to_image(rgb_frame);
         self.processed_timestamp_ms = Some(timestamp_ms);
         Ok(image)
     }
@@ -2087,23 +2081,138 @@ fn is_ffmpeg_incomplete_error(error: &anyhow::Error) -> bool {
     )
 }
 
-fn video_frame_to_image(frame: Video) -> ColorImage {
-    let size = [frame.width() as usize, frame.height() as usize];
-    let data = frame.data(0);
-    let stride = frame.stride(0);
-    let pixel_size_bytes = 3;
-    let byte_width: usize = pixel_size_bytes * frame.width() as usize;
-    let height: usize = frame.height() as usize;
-    let mut pixels = vec![];
-    for line in 0..height {
-        let begin = line * stride;
-        let end = begin + byte_width;
-        let data_line = &data[begin..end];
-        pixels.extend(
-            data_line
-                .chunks_exact(pixel_size_bytes)
-                .map(|p| Color32::from_rgb(p[0], p[1], p[2])),
-        )
+struct FrameConverter {
+    scaler: Context,
+    output: Video,
+}
+
+impl FrameConverter {
+    fn new(frame: &Video, format: Pixel) -> Result<Self> {
+        let (w, h) = (frame.width(), frame.height());
+        Ok(Self {
+            scaler: Context::get(frame.format(), w, h, format, w, h, Flags::BILINEAR)?,
+            output: Video::empty(),
+        })
     }
-    ColorImage { size, pixels }
+
+    fn matches(&self, frame: &Video) -> bool {
+        let input = self.scaler.input();
+        (input.format, input.width, input.height) == (frame.format(), frame.width(), frame.height())
+    }
+
+    fn convert(&mut self, frame: &Video) -> Result<ColorImage> {
+        self.scaler.run(frame, &mut self.output)?;
+        let (w, h) = (frame.width() as usize, frame.height() as usize);
+        let data = self.output.data(0);
+        let stride = self.output.stride(0);
+        if self.output.format() == Pixel::RGBA {
+            // Only opaque YUV420P enters this path. Alpha is always 255.
+            if stride != w * 4 {
+                anyhow::bail!("Unexpected RGBA stride");
+            }
+            return Ok(ColorImage::from_rgba_premultiplied([w, h], data));
+        }
+        let mut pixels = Vec::with_capacity(w * h);
+        for row in data.chunks_exact(stride) {
+            pixels.extend(
+                row[..w * 3]
+                    .chunks_exact(3)
+                    .map(|p| Color32::from_rgb(p[0], p[1], p[2])),
+            );
+        }
+        Ok(ColorImage {
+            size: [w, h],
+            pixels,
+        })
+    }
+}
+
+fn convert_frame(cache: &mut Option<FrameConverter>, frame: &Video) -> Result<ColorImage> {
+    if cache.as_ref().is_some_and(|c| !c.matches(frame)) {
+        *cache = None;
+    }
+    // These dimensions enable swscale's AArch64 NEON path and packed RGBA
+    // output. Other formats (including video with alpha) keep RGB24 semantics.
+    if cache.is_none()
+        && frame.format() == Pixel::YUV420P
+        && frame.width() % 16 == 0
+        && frame.height() % 2 == 0
+    {
+        *cache = FrameConverter::new(frame, Pixel::RGBA).ok();
+    }
+    if let Some(converter) = cache {
+        match converter.convert(frame) {
+            Ok(image) => return Ok(image),
+            Err(error) if converter.scaler.output().format == Pixel::RGB24 => {
+                *cache = None;
+                return Err(error);
+            }
+            Err(_) => *cache = None,
+        }
+    }
+    // Remember the fallback for this input instead of retrying each frame.
+    let mut rgb = FrameConverter::new(frame, Pixel::RGB24)?;
+    let image = rgb.convert(frame)?;
+    *cache = Some(rgb);
+    Ok(image)
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+
+    fn sample(width: u32, height: u32, format: Pixel) -> Video {
+        let mut frame = Video::new(format, width, height);
+        for plane in 0..frame.planes() {
+            frame.data_mut(plane).fill([100, 90, 180][plane]);
+        }
+        frame
+    }
+
+    #[test]
+    fn rgba_reuses_storage_and_updates_all_pixels() {
+        let mut frame = sample(320, 240, Pixel::YUV420P);
+        let mut cache = None;
+        let color = convert_frame(&mut cache, &frame).unwrap();
+        let converter = cache.as_ref().unwrap();
+        assert_eq!(converter.output.format(), Pixel::RGBA);
+        let buffer = converter.output.data(0).as_ptr();
+        let reference = FrameConverter::new(&frame, Pixel::RGB24)
+            .unwrap()
+            .convert(&frame)
+            .unwrap();
+        assert_eq!(color.size, reference.size);
+        for (a, b) in color.pixels.iter().zip(reference.pixels) {
+            assert_eq!(a.a(), 255);
+            for (x, y) in a.to_array().into_iter().zip(b.to_array()) {
+                assert!(x.abs_diff(y) <= 4);
+            }
+        }
+        frame.data_mut(0).fill(16);
+        frame.data_mut(1).fill(128);
+        frame.data_mut(2).fill(128);
+        let black = convert_frame(&mut cache, &frame).unwrap();
+        assert_eq!(cache.unwrap().output.data(0).as_ptr(), buffer);
+        assert!(black
+            .pixels
+            .iter()
+            .all(|p| p.r() <= 1 && p.g() <= 1 && p.b() <= 1 && p.a() == 255));
+    }
+
+    #[test]
+    fn format_and_size_changes_keep_rgb_fallback_and_skip_padding() {
+        let mut cache = None;
+        for (width, format, selected) in [
+            (320, Pixel::YUV420P, Pixel::RGBA),
+            (318, Pixel::YUV420P, Pixel::RGB24),
+            (320, Pixel::YUV420P, Pixel::RGBA),
+            (320, Pixel::YUV422P, Pixel::RGB24),
+        ] {
+            let frame = sample(width, 240, format);
+            let image = convert_frame(&mut cache, &frame).unwrap();
+            assert_eq!(cache.as_ref().unwrap().output.format(), selected);
+            assert_eq!(image.pixels.len(), width as usize * 240);
+            assert_eq!(image.pixels[0], *image.pixels.last().unwrap());
+        }
+    }
 }
