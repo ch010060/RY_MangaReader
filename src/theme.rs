@@ -9,6 +9,9 @@ use std::sync::Arc;
 // 4-tier dark surface hierarchy (shared identically on Windows and macOS)
 pub(crate) const CANVAS_READ: egui::Color32 = egui::Color32::from_rgb(14, 16, 20);
 pub(crate) const CANVAS_BROWSE: egui::Color32 = egui::Color32::from_rgb(17, 20, 26);
+// Near-black grays can visibly pulse on OLED displays with variable refresh.
+// Keep the fullscreen reading margins and page picker at the same black level.
+pub(crate) const CANVAS_FULLSCREEN: egui::Color32 = egui::Color32::BLACK;
 pub(crate) const SURFACE_SIDEBAR: egui::Color32 = egui::Color32::from_rgb(22, 25, 32);
 pub(crate) const SURFACE_CHROME: egui::Color32 = egui::Color32::from_rgb(30, 34, 43);
 pub(crate) const SURFACE_CARD: egui::Color32 = egui::Color32::from_rgb(27, 32, 41);

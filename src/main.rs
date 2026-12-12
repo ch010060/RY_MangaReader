@@ -9287,6 +9287,8 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(if browsing {
                 theme::CANVAS_BROWSE
+            } else if fullscreen_reader {
+                theme::CANVAS_FULLSCREEN
             } else {
                 theme::CANVAS_READ
             }))
