@@ -74,7 +74,7 @@ impl App {
         let action = egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(theme::CANVAS_BROWSE)
+                    .fill(theme::CANVAS_FULLSCREEN)
                     .inner_margin(18.0),
             )
             .show(ctx, |ui| grid.show(ui, self))
@@ -264,7 +264,7 @@ impl PageOverview {
                         )
                     } else {
                         (
-                            theme::SURFACE_CARD,
+                            theme::CANVAS_FULLSCREEN,
                             egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                         )
                     };
@@ -286,7 +286,11 @@ impl PageOverview {
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                         );
                     } else {
-                        painter.rect_filled(preview, theme::ROUNDING_CONTROL, theme::CANVAS_READ);
+                        painter.rect_filled(
+                            preview,
+                            theme::ROUNDING_CONTROL,
+                            theme::CANVAS_FULLSCREEN,
+                        );
                     }
                     let number = painter.text(
                         egui::pos2(rect.center().x, rect.bottom() - 14.0),

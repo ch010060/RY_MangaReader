@@ -40,6 +40,8 @@ mod reading_preferences;
 mod seven_backend;
 mod stream_archive;
 mod theme;
+#[cfg(windows)]
+mod windows_fullscreen;
 mod work_completion;
 mod work_gate;
 mod zip_reader;
@@ -4602,6 +4604,8 @@ struct App {
     continuous_reading: bool,
     trim_margins: bool,
     fullscreen: bool,
+    #[cfg(windows)]
+    windowed: Option<windows_fullscreen::Windowed>,
     /// 作業系統上一次回報的全螢幕狀態（macOS 綠色按鈕也能切換全螢幕）
     os_fullscreen: Option<bool>,
     status: String,
@@ -4840,6 +4844,8 @@ impl App {
             continuous_reading: state.continuous_reading,
             trim_margins: state.trim_margins,
             fullscreen: false,
+            #[cfg(windows)]
+            windowed: None,
             os_fullscreen: None,
             status: String::new(),
             state,
@@ -7591,6 +7597,11 @@ fn paint_pages(
 }
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        windows_fullscreen::fit_to_monitor(input, ctx.zoom_factor());
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_aspects();
         if self.save_due.is_some() {
@@ -9287,6 +9298,8 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(if browsing {
                 theme::CANVAS_BROWSE
+            } else if fullscreen_reader {
+                theme::CANVAS_FULLSCREEN
             } else {
                 theme::CANVAS_READ
             }))
@@ -9748,6 +9761,12 @@ impl eframe::App for App {
 
         if toggle_fullscreen {
             self.fullscreen = !self.fullscreen;
+            #[cfg(windows)]
+            if self.fullscreen {
+                self.windowed = windows_fullscreen::enter(_frame);
+            } else {
+                windows_fullscreen::leave(_frame, self.windowed.take());
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
 
