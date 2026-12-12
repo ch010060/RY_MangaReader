@@ -2662,6 +2662,7 @@ dependencies = [
  "jxl-oxide",
  "libavif-sys",
  "percent-encoding",
+ "raw-window-handle",
  "rfd",
  "same-file",
  "sdl2",
