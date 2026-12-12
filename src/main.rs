@@ -33,6 +33,7 @@ mod page_overview;
 mod page_scrub;
 mod quick_preview;
 mod rar_backend;
+mod reader_budget;
 mod reader_layout;
 mod reader_tools;
 mod reading_preferences;
@@ -40,6 +41,7 @@ mod seven_backend;
 mod stream_archive;
 mod theme;
 mod work_completion;
+mod work_gate;
 mod zip_reader;
 
 use image_display::{AutoTone, Resampler, Resampling, Rotation};
