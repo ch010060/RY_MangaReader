@@ -28,6 +28,7 @@ mod image_display;
 mod jpeg_thumb;
 mod jpeg_xl;
 mod page_jump;
+mod page_overview;
 mod page_scrub;
 mod quick_preview;
 mod reader_layout;
@@ -4554,6 +4555,7 @@ struct App {
     spread_layout: reader_layout::SpreadLayout,
     spread_starts: std::collections::BTreeSet<usize>,
     page_jump: Option<page_jump::PageJump>,
+    page_overview: Option<page_overview::PageOverview>,
     page_scrub: page_scrub::PageScrub,
     reader_hud: file_info::ReaderHud,
     continuous: continuous_reader::ContinuousReader,
@@ -4798,6 +4800,7 @@ impl App {
             spread_layout: Default::default(),
             spread_starts: Default::default(),
             page_jump: None,
+            page_overview: None,
             page_scrub: Default::default(),
             reader_hud: Default::default(),
             continuous: continuous_reader::ContinuousReader::new(ctx.clone()),
@@ -5094,6 +5097,7 @@ impl App {
 
     fn close_book(&mut self) {
         self.page_jump = None;
+        self.page_overview = None;
         self.reading_round = ReadingRound::default();
         self.pending_finish = None;
         self.stop_playback();
@@ -5243,6 +5247,7 @@ impl App {
 
     fn open_path_inner(&mut self, path: PathBuf) {
         self.page_jump = None;
+        self.page_overview = None;
         self.quick_preview.close();
         if path
             .extension()
@@ -7439,6 +7444,10 @@ impl eframe::App for App {
         let typing_in_text = ctx.memory(|m| {
             m.has_focus(egui::Id::new(SEARCH_BOX_ID)) || m.has_focus(egui::Id::new(INTERVAL_BOX_ID))
         });
+        if self.show_page_overview(ctx, typing_in_text) {
+            self.flush_due_save(ctx);
+            return;
+        }
         // Leave activation keys with focused controls, including when Tab moves focus this frame.
         let control_owns_activation = icons::control_has_keyboard_focus(ctx)
             || ctx.input(|input| input.key_pressed(egui::Key::Tab));
@@ -9609,6 +9618,12 @@ impl eframe::App for App {
         {
             self.persist();
         }
+        self.flush_due_save(ctx);
+    }
+}
+
+impl App {
+    fn flush_due_save(&mut self, ctx: &egui::Context) {
         if let Some(due) = self.save_due {
             let closing = ctx.input(|i| i.viewport().close_requested());
             let now = Instant::now();
