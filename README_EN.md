@@ -103,6 +103,8 @@ When a file is opened, the right side switches to the reading or video playback 
 | `C` | Toggle separate cover display; in double-page mode, the cover is displayed alone with a blank page beside it |
 | `1` / `2` / `3` | Fit to window / fit to width / original size |
 | `F11` | Toggle fullscreen |
+| `I` | In fullscreen reading, cycle through brief page numbers, pinned details and off. In windowed mode, toggle **Show file info** |
+| Page slider | Hover or drag to preview a page number. Pause briefly for a thumbnail. Release to jump, or press `Esc` while dragging to stay on the current page |
 | `Ctrl + Cmd + F` (macOS) | Toggle fullscreen (on Mac keyboards, F11 is a media key or Show Desktop by default) |
 | `Ctrl + O` | Open file |
 | `P` | After opening an image, archive, or folder: start / pause / resume forward slideshow. If reverse playback is active, pressing `P` switches to forward playback |
@@ -125,6 +127,9 @@ Video volume is retained when switching between videos and is remembered after r
 
 ### Other Reading Behavior
 
+- **View → Show file info** is on by default and remembers your choice. In fullscreen reading, the page number fades after about a second. Turning off file info hides the page number too. Pinning details shows the filename, dimensions and zoom for each page when available. Leaving fullscreen clears the pin.
+- The pointer hides after two seconds of inactivity in fullscreen reading. Move the mouse to show it again.
+
 - Landscape pages (width greater than height) are automatically displayed as single pages.
 - Reading progress, the last browsed folder, double-page mode, cover display, spread order, mouse page buttons, zoom, and sorting preferences are saved.
 
@@ -134,7 +139,7 @@ Video volume is retained when switching between videos and is remembered after r
 
 Open an image, comic archive, or PDF and choose **View → Reading Mode → Continuous Vertical Scroll**. Pages are stacked vertically and fit to the width of the reading area. Scroll with the mouse wheel or by dragging the image. Choose **Paged** to return to single-page or double-page viewing and use fixed zoom.
 
-- The **Pages** sidebar defaults to **Thumbnails** and can switch to **List**. Click an entry to jump to that page. If the sidebar is hidden, choose **View → Show Sidebar**.
+- The **Pages** sidebar defaults to **Thumbnails**. When only part of the current page fits, a blue outline tracks the visible area as you scroll. Click a spot in the thumbnail to view that part of the page. Click the page number below it or an entry in **List** to jump to the top of the page. If the sidebar is hidden, choose **View → Show Sidebar**.
 - **View → Go to Page…** aligns the selected page with the top of the reading area and updates the sidebar. It also works in paged mode, where double-page view opens the spread containing the selected page.
 - When opening at a specific page or resuming a book, the sidebar highlights that page and brings it into view. The highlight follows as you scroll or turn pages. Resuming also restores the position within the page.
 - With **Mark as read** or **Move to Trash** enabled, eligible books reopen at the first page so the reader can track whether you finish them in the current session.
