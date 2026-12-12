@@ -51,8 +51,9 @@ impl PageScrub {
         ui: &mut egui::Ui,
         book: &Book,
         path: Option<&Path>,
-        current: usize,
+        visible: &[usize],
     ) -> Option<usize> {
+        let current = *visible.first()?;
         let len = book.len();
         let mut value = self.dragging.unwrap_or(current) + 1;
         ui.spacing_mut().slider_width = (ui.available_width() - 360.0).clamp(80.0, 220.0);
@@ -63,7 +64,8 @@ impl PageScrub {
                 .show_value(false),
         );
         self.id = Some(response.id);
-        icons::show_control_keyboard_focus(ui, &response, theme::ROUNDING_CONTROL);
+        // Unlike a button, the slider does not activate on Space or Enter.
+        icons::paint_keyboard_focus(ui, &response, theme::ROUNDING_CONTROL);
         if !ui.is_enabled() || !ui.input(|i| i.focused) {
             self.cancel();
             return None;
@@ -97,8 +99,26 @@ impl PageScrub {
                 // egui's drag-only slider misses a press + release in one frame.
                 jump = hovered_page;
             } else if response.changed() && response.interact_pointer_pos().is_none() {
-                // Keyboard and accessibility changes are already discrete.
-                jump = Some(value - 1);
+                // egui counts modified arrows too. Keep book shortcuts with the reader.
+                let switching_books = ui.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(
+                            event, egui::Event::Key {
+                                key: egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                                pressed: true, modifiers, ..
+                            } if modifiers.ctrl || modifiers.command
+                        )
+                    })
+                });
+                if !switching_books {
+                    // A one-page increment within the spread would snap back to its start.
+                    let page = value - 1;
+                    jump = if page > current && visible.contains(&page) {
+                        Some(visible.last()? + 1).filter(|&next| next < len)
+                    } else {
+                        Some(page)
+                    };
+                }
             }
         }
         // Keep the page unobscured after a jump or Escape, even if the pointer
@@ -297,6 +317,10 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Option<usize> {
+            self.frame_on(&[0], events)
+        }
+
+        fn frame_on(&mut self, visible: &[usize], events: Vec<egui::Event>) -> Option<usize> {
             let mut jump = None;
             let input = egui::RawInput {
                 events,
@@ -308,7 +332,7 @@ mod tests {
             let _ = self.ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        jump = self.scrub.show(ui, &book, None, 0).or(jump);
+                        jump = self.scrub.show(ui, &book, None, visible).or(jump);
                     });
                     self.rect = ctx.read_response(self.scrub.id.unwrap()).unwrap().rect;
                 });
@@ -406,17 +430,29 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_steps_one_page_without_waiting_for_mouse() {
+    fn keyboard_steps_past_the_visible_pages_and_leaves_book_shortcuts_alone() {
         let mut f = Fixture::new();
         f.ctx.memory_mut(|m| m.request_focus(f.scrub.id.unwrap()));
         assert!(f.scrub.has_focus(&f.ctx));
-        let key = egui::Event::Key {
-            key: egui::Key::ArrowRight,
+        assert!(!icons::control_has_keyboard_focus(&f.ctx));
+        let key = |key, modifiers| egui::Event::Key {
+            key,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         };
-        assert_eq!(f.frame(vec![key]), Some(1));
+        let right = || key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(f.frame(vec![right()]), Some(1));
+        assert_eq!(f.frame_on(&[7, 8], vec![right()]), Some(9));
+        assert_eq!(f.frame_on(&[99, 100], vec![right()]), None);
+        let left = key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(f.frame_on(&[7, 8], vec![left]), Some(6));
+        for modifiers in [egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+            assert_eq!(
+                f.frame_on(&[7, 8], vec![key(egui::Key::ArrowRight, modifiers)]),
+                None
+            );
+        }
     }
 }

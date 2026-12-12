@@ -8512,12 +8512,9 @@ impl eframe::App for App {
                             );
                         } else if len > 1 {
                             if let Some(book) = &self.book {
-                                new_page = self.page_scrub.show(
-                                    ui,
-                                    book,
-                                    self.book_path.as_deref(),
-                                    self.page,
-                                );
+                                new_page =
+                                    self.page_scrub
+                                        .show(ui, book, self.book_path.as_deref(), &vis);
                             }
                         }
 
