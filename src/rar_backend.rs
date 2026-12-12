@@ -88,6 +88,17 @@ pub(super) fn decode(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(usize, Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
+    decode_groups(path, &[group], cancel, emit)
+}
+
+// Read independent groups in physical order with one archive cursor. All
+// intervening headers still count toward the same extraction limits.
+pub(super) fn decode_groups(
+    path: &Path,
+    mut groups: &[usize],
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(usize, Vec<u8>) -> Result<(), String>,
+) -> Result<(), String> {
     check_cancel(cancel)?;
     let mut archive = Archive::new(path)
         .open_for_processing()
@@ -95,7 +106,7 @@ pub(super) fn decode(
     let solid = archive.is_solid();
     if archive.volume_info() != VolumeInfo::None
         || archive.has_encrypted_headers()
-        || (solid && group != 0)
+        || (solid && groups != [0])
     {
         return Err("RAR 已變更，請重新開啟".into());
     }
@@ -113,10 +124,11 @@ pub(super) fn decode(
             return Err("RAR 已變更，請重新開啟".into());
         }
         let image = limits.account(ordinal, entry)?;
-        if !solid && ordinal == group && !image {
+        let wanted = solid || groups.first() == Some(&ordinal);
+        if !solid && wanted && !image {
             return Err("RAR 已變更，請重新開啟".into());
         }
-        archive = if image && (solid || ordinal == group) {
+        archive = if image && wanted {
             let expected = entry.unpacked_size;
             let (bytes, next) = header.read().map_err(|e| format!("解壓縮 RAR 失敗：{e}"))?;
             check_cancel(cancel)?;
@@ -125,7 +137,10 @@ pub(super) fn decode(
             }
             emit(ordinal, bytes)?;
             if !solid {
-                return Ok(());
+                groups = &groups[1..];
+                if groups.is_empty() {
+                    return Ok(());
+                }
             }
             next
         } else {
@@ -242,6 +257,30 @@ mod tests {
         assert_eq!(seen, [(2, b"first".to_vec())]);
         assert!(decode(&path, 0, &cancel, &mut |_, _| unreachable!()).is_err());
         assert!(decode(&path, 1, &cancel, &mut |_, _| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn one_pass_preserves_physical_ordinals_and_stops_on_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.rar");
+        std::fs::write(&path, PLAIN).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        decode_groups(&path, &[0, 2], &cancel, &mut |i, bytes| {
+            seen.push((i, bytes));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [(0, b"second".to_vec()), (2, b"first".to_vec())]);
+        let result = decode_groups(&path, &[0, 2], &cancel, &mut |i, _| {
+            assert_eq!(i, 0);
+            cancel.store(true, SeqCst);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "已取消");
+        cancel.store(false, SeqCst);
+        std::fs::write(&path, SOLID).unwrap();
+        assert!(decode_groups(&path, &[0, 2], &cancel, &mut |_, _| unreachable!()).is_err());
     }
 
     #[test]
