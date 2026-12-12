@@ -1303,8 +1303,20 @@ impl Player {
 
         #[cfg(target_os = "macos")]
         {
-            // The video path has already retried in software. Never spin on EOF.
-            let _ = streamer.try_set_texture_handle()?;
+            // A damaged leading packet can precede a playable keyframe. Bound
+            // retries on malformed streams and stop immediately on EOF.
+            let mut retries = 32;
+            while let Err(error) = streamer.try_set_texture_handle() {
+                if retries == 0
+                    || !matches!(
+                        error.downcast_ref::<ffmpeg::Error>(),
+                        Some(ffmpeg::Error::InvalidData)
+                    )
+                {
+                    return Err(error);
+                }
+                retries -= 1;
+            }
         }
         #[cfg(not(target_os = "macos"))]
         loop {
