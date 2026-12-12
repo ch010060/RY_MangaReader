@@ -27,6 +27,7 @@ mod icons;
 mod image_display;
 mod jpeg_xl;
 mod page_jump;
+mod page_scrub;
 mod quick_preview;
 mod reader_layout;
 mod theme;
@@ -4475,6 +4476,7 @@ struct App {
     folder_media_pos: Option<usize>,
     page: usize,
     page_jump: Option<page_jump::PageJump>,
+    page_scrub: page_scrub::PageScrub,
     reader_hud: file_info::ReaderHud,
     continuous: continuous_reader::ContinuousReader,
     cache: HashMap<usize, Slot>,
@@ -4714,6 +4716,7 @@ impl App {
             folder_media_pos: None,
             page: 0,
             page_jump: None,
+            page_scrub: Default::default(),
             reader_hud: Default::default(),
             continuous: continuous_reader::ContinuousReader::new(ctx.clone()),
             cache: HashMap::new(),
@@ -5513,6 +5516,7 @@ impl App {
     fn reset_pages(&mut self) {
         self.cache.clear();
         self.page_gen.fetch_add(1, SeqCst); // 讓背景還在解的舊頁面作廢
+        self.page_scrub.reset();
         self.reader_hud.reset_page();
     }
 
@@ -7428,6 +7432,10 @@ impl eframe::App for App {
         let jump_open = self.page_jump.is_some();
         let foreground_blocks_input = jump_open || preview_blocks_input;
         let mut overlay_blocks_input = foreground_blocks_input || settings_was_open;
+        if self.fullscreen || overlay_blocks_input || !can_jump_to_page || !ctx.input(|i| i.focused)
+        {
+            self.page_scrub.cancel();
+        }
         if jump_open || settings_was_open {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = egui::Vec2::ZERO;
@@ -7504,7 +7512,9 @@ impl eframe::App for App {
         let mut want_refresh = key(egui::Key::F5);
         let mut toggle_magnifier = false;
 
-        if key(egui::Key::Escape) && ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape))
+        if key(egui::Key::Escape)
+            && ctx.input(|i| i.events.iter().any(quick_preview::fresh_escape))
+            && !self.page_scrub.cancel()
         {
             if self.fullscreen {
                 toggle_fullscreen = true;
@@ -7628,13 +7638,14 @@ impl eframe::App for App {
             }
         } else if self.book.is_some() {
             let vertical_page_keys = continuous_before && !typing_in_text;
-            if plain_key(egui::Key::ArrowRight)
+            let slider_focused = self.page_scrub.has_focus(ctx);
+            if (!slider_focused && plain_key(egui::Key::ArrowRight))
                 || (!control_owns_activation && key(egui::Key::Space))
                 || (vertical_page_keys && plain_key(egui::Key::ArrowDown))
             {
                 self.go_next(ctx, true);
             }
-            if plain_key(egui::Key::ArrowLeft)
+            if (!slider_focused && plain_key(egui::Key::ArrowLeft))
                 || (vertical_page_keys && plain_key(egui::Key::ArrowUp))
             {
                 self.go_prev(ctx);
@@ -8500,14 +8511,13 @@ impl eframe::App for App {
                                     .color(theme::TEXT_SECONDARY),
                             );
                         } else if len > 1 {
-                            let mut slider_page = self.page + 1;
-                            let slider_w = (ui.available_width() - 360.0).clamp(80.0, 220.0);
-                            ui.spacing_mut().slider_width = slider_w;
-                            let resp = ui.add(
-                                egui::Slider::new(&mut slider_page, 1..=len).show_value(false),
-                            );
-                            if resp.changed() {
-                                new_page = Some(slider_page - 1);
+                            if let Some(book) = &self.book {
+                                new_page = self.page_scrub.show(
+                                    ui,
+                                    book,
+                                    self.book_path.as_deref(),
+                                    self.page,
+                                );
                             }
                         }
 
@@ -9389,6 +9399,7 @@ impl eframe::App for App {
 
         if !overlay_blocks_input
             && self.page_jump.is_none()
+            && !self.page_scrub.is_dragging()
             && matches!(self.playback, Playback::Forward | Playback::Reverse)
         {
             if self.book.is_none() && self.loading.is_none() {
