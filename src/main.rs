@@ -31,6 +31,8 @@ mod page_jump;
 mod page_scrub;
 mod quick_preview;
 mod reader_layout;
+mod reader_tools;
+mod reading_preferences;
 mod theme;
 mod work_completion;
 
@@ -321,6 +323,8 @@ struct DecodedPage {
     frames: Vec<(egui::ColorImage, Duration)>,
     file_info: FileInfo,
     preview_only: bool,
+    /// Original file dimensions for spread pairing and the info overlay.
+    uncropped_size: Option<egui::Vec2>,
     /// 尺寸超過貼圖上限時，仍以縮小前的尺寸計算固定倍率。
     original_size: Option<egui::Vec2>,
 }
@@ -342,6 +346,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
                 ..FileInfo::default()
             },
             preview_only: false,
+            uncropped_size: None,
             original_size: None,
         });
     }
@@ -359,6 +364,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
             ..FileInfo::default()
         },
         preview_only,
+        uncropped_size: None,
         original_size,
     })
 }
@@ -495,6 +501,7 @@ struct PageImage {
     file_info: FileInfo,
     preview_only: bool,
     original_size: Option<egui::Vec2>,
+    uncropped_size: Option<egui::Vec2>,
     duration: Duration,
     /// 所有畫格的貼圖約佔多少記憶體（寬 × 高 × 4）
     bytes: usize,
@@ -624,6 +631,7 @@ struct PageJob {
     request: u64,
     source: PageSource,
     tone: AutoTone,
+    trim_margins: bool,
 }
 
 struct PageResult {
@@ -720,6 +728,7 @@ fn load_page_frames(source: PageSource) -> Result<DecodedPage, String> {
                 frames: vec![(image, Duration::ZERO)],
                 file_info: FileInfo::default(),
                 preview_only: false,
+                uncropped_size: None,
                 original_size: None,
             })
         }
@@ -770,6 +779,9 @@ fn spawn_page_workers(
             // Acknowledge skipped requests so a quick jump back can load them again.
             let page = wanted.then(|| {
                 load_page_frames(job.source).map(|mut page| {
+                    if job.trim_margins {
+                        reader_tools::trim_white_margins(&mut page);
+                    }
                     job.tone.apply(&mut page.frames);
                     page
                 })
@@ -2338,6 +2350,13 @@ fn archive_image(
                     if unpacked_total > MAX_EXTRACT_TOTAL {
                         return None;
                     }
+                    if is_image_name(&name) {
+                        if ordinal == 0 {
+                            let (data, _rest) = header.read().ok()?;
+                            return Some(data);
+                        }
+                        ordinal -= 1;
+                    }
                 }
                 archive = header.skip().ok()?;
             }
@@ -2351,13 +2370,6 @@ fn make_thumb(path: &Path) -> Option<egui::ColorImage> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-                    if is_image_name(&name) {
-                        if ordinal == 0 {
-                            let (data, _rest) = header.read().ok()?;
-                            return Some(data);
-                        }
-                        ordinal -= 1;
-                    }
         .unwrap_or("")
         .to_ascii_lowercase();
     if !path.is_dir() && VIDEO_EXTS.contains(&ext.as_str()) {
@@ -2989,6 +3001,32 @@ impl Language {
 
 fn tr(language: Language, traditional: &'static str) -> &'static str {
     match (language, traditional) {
+        (Language::SimplifiedChinese, "頁面總覽") => "页面总览",
+        (Language::English, "頁面總覽") => "Page overview",
+        (Language::Japanese, "頁面總覽") => "ページ一覧",
+        (Language::SimplifiedChinese, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
+            "方向键选页　Enter 跳转　Tab / Esc 返回"
+        }
+        (Language::English, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
+            "Arrows to select    Enter to jump    Tab / Esc to return"
+        }
+        (Language::Japanese, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
+            "矢印で選択　Enter で移動　Tab / Esc で戻る"
+        }
+        (Language::SimplifiedChinese, "從此頁重新配對") => "从此页重新配对",
+        (Language::English, "從此頁重新配對") => "Group from this page",
+        (Language::Japanese, "從此頁重新配對") => "このページから見開きを組み直す",
+        (Language::SimplifiedChinese, "重設雙頁配對") => "重置双页配对",
+        (Language::English, "重設雙頁配對") => "Reset page grouping",
+        (Language::Japanese, "重設雙頁配對") => "見開きをリセット",
+        (Language::SimplifiedChinese, "重設此作品閱讀設定") => "重置本作品阅读设置",
+        (Language::English, "重設此作品閱讀設定") => {
+            "Reset reading settings for this book"
+        }
+        (Language::Japanese, "重設此作品閱讀設定") => "この作品の閲覧設定をリセット",
+        (Language::SimplifiedChinese, "自動裁白邊") => "自动裁白边",
+        (Language::English, "自動裁白邊") => "Trim white margins",
+        (Language::Japanese, "自動裁白邊") => "白い余白を自動で切り取る",
         (Language::SimplifiedChinese, "檔案") => "文件",
         (Language::English, "檔案") => "File",
         (Language::Japanese, "檔案") => "ファイル",
@@ -3864,6 +3902,8 @@ enum ThumbnailMode {
 struct State {
     last_dir: Option<String>,
     pos: HashMap<String, usize>,
+    book_preferences: HashMap<PathBuf, reading_preferences::BookPreferences>,
+    trim_margins: bool,
     continuous_positions: HashMap<String, continuous_reader::Bookmark>,
     continuous_reading: bool,
     continuous_toc: continuous_toc::TocMode,
@@ -3961,6 +4001,7 @@ impl State {
         self.pos.clear();
         self.continuous_positions.clear();
         self.read_works.clear();
+        self.book_preferences.clear();
         self.last_dir = None;
         self.tree_expanded.clear();
         self.save();
@@ -3989,6 +4030,14 @@ impl State {
             if let Some((k, v)) = line.split_once('\t') {
                 match k {
                     "dir" => st.last_dir = Some(v.to_string()),
+                    "trim_margins" => st.trim_margins = v == "true",
+                    "book_preferences" if st.book_preferences.len() < 20_000 => {
+                        if let Some((path, settings)) =
+                            reading_preferences::BookPreferences::decode(v)
+                        {
+                            st.book_preferences.insert(path, settings);
+                        }
+                    }
                     "continuous_reading" => st.continuous_reading = v == "true",
                     "continuous_toc" => st.continuous_toc = continuous_toc::TocMode::parse(v),
                     "continuous_position" => {
@@ -4014,18 +4063,7 @@ impl State {
                         st.mouse_left_button_next = v.parse().unwrap_or_default()
                     }
                     "cover_alone" => st.cover_alone = v.parse().ok(),
-                    "fit" => {
-                        st.fit = match v {
-                            "window" => Some(Fit::Window),
-                            "width" => Some(Fit::Width),
-                            "original" => Some(Fit::Original),
-                            _ => v
-                                .strip_prefix("fixed:")
-                                .and_then(|percent| percent.parse().ok())
-                                .filter(|percent| FIXED_ZOOM_PRESETS.contains(percent))
-                                .map(Fit::Fixed),
-                        }
-                    }
+                    "fit" => st.fit = Fit::parse(v),
                     "sort_key" => {
                         st.sort_key = match v {
                             "name" => Some(SortKey::Name),
@@ -4089,6 +4127,12 @@ impl State {
     fn to_text(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("finish_action\t{}\n", self.finish_action.as_str()));
+        out.push_str(&format!("trim_margins\t{}\n", self.trim_margins));
+        for (path, settings) in &self.book_preferences {
+            if let Some(line) = settings.encode(path) {
+                out.push_str(&line);
+            }
+        }
         for (path, &stamp) in &self.read_works {
             if let Some(value) = encode_mark(path, stamp) {
                 out.push_str(&format!("read_work\t{value}\n"));
@@ -4120,12 +4164,7 @@ impl State {
             out.push_str(&format!("cover_alone\t{v}\n"));
         }
         if let Some(v) = self.fit {
-            let value = match v {
-                Fit::Window => "window".to_owned(),
-                Fit::Width => "width".to_owned(),
-                Fit::Original => "original".to_owned(),
-                Fit::Fixed(percent) => format!("fixed:{percent}"),
-            };
+            let value = v.setting();
             out.push_str(&format!("fit\t{value}\n"));
         }
         if let Some(v) = self.sort_key {
@@ -4512,6 +4551,8 @@ struct App {
     folder_media: Vec<FileEntry>,
     folder_media_pos: Option<usize>,
     page: usize,
+    spread_layout: reader_layout::SpreadLayout,
+    spread_starts: std::collections::BTreeSet<usize>,
     page_jump: Option<page_jump::PageJump>,
     page_scrub: page_scrub::PageScrub,
     reader_hud: file_info::ReaderHud,
@@ -4523,6 +4564,8 @@ struct App {
     rtl: bool,
     cover_alone: bool,
     fit: Fit,
+    continuous_reading: bool,
+    trim_margins: bool,
     fullscreen: bool,
     /// 作業系統上一次回報的全螢幕狀態（macOS 綠色按鈕也能切換全螢幕）
     os_fullscreen: Option<bool>,
@@ -4598,10 +4641,10 @@ struct App {
 
 impl App {
     fn set_continuous_reading(&mut self, continuous: bool, ctx: &egui::Context) {
-        if self.state.continuous_reading == continuous {
+        if self.continuous_reading == continuous {
             return;
         }
-        self.state.continuous_reading = continuous;
+        self.continuous_reading = continuous;
         self.last_view.clear();
         if continuous {
             self.continuous.seek_to(self.page);
@@ -4752,6 +4795,8 @@ impl App {
             folder_media: Vec::new(),
             folder_media_pos: None,
             page: 0,
+            spread_layout: Default::default(),
+            spread_starts: Default::default(),
             page_jump: None,
             page_scrub: Default::default(),
             reader_hud: Default::default(),
@@ -4761,6 +4806,8 @@ impl App {
             rtl,
             cover_alone,
             fit,
+            continuous_reading: state.continuous_reading,
+            trim_margins: state.trim_margins,
             fullscreen: false,
             os_fullscreen: None,
             status: String::new(),
@@ -5081,6 +5128,8 @@ impl App {
             }
         }
         self.book = None;
+        self.restore_reading(None, 0);
+        self.spread_layout = Default::default();
         self.book_path = None;
         self.media_file_info = FileInfo::default();
         self.list_seen = usize::MAX;
@@ -5176,6 +5225,8 @@ impl App {
                     .collect();
                 sort_entries(&mut self.folder_media, self.sort);
                 self.page = pos;
+                self.spread_layout =
+                    reader_layout::SpreadLayout::new(self.book_len(), &self.folder_media);
                 self.reset_pages();
                 self.continuous.reset(self.book_len(), (pos, 0.0));
             }
@@ -5350,8 +5401,9 @@ impl App {
             self.state.clear_book_progress(&key);
         }
         let nav_start = self.nav_start.take();
+        self.restore_reading(Some(&effective), len);
         let saved_continuous = self.state.continuous_positions.get(&key).copied();
-        let bookmark = if self.state.continuous_reading && nav_start.is_none() && start.is_none() {
+        let bookmark = if self.continuous_reading && nav_start.is_none() && start.is_none() {
             saved_continuous
         } else {
             None
@@ -5403,6 +5455,7 @@ impl App {
         } else {
             FileInfo::default()
         };
+        self.spread_layout = reader_layout::SpreadLayout::new(len, &self.folder_media);
         self.book = Some(book);
         self.book_path = Some(effective);
         self.page = page;
@@ -5521,7 +5574,7 @@ impl App {
         };
         if self.reading_round.is_tracking() {
             self.state.clear_book_progress(&key);
-        } else if self.state.continuous_reading {
+        } else if self.continuous_reading {
             self.state.continuous_positions.insert(
                 key.clone(),
                 continuous_reader::Bookmark {
@@ -5537,15 +5590,6 @@ impl App {
         self.saved_page = self.page;
         // 停止翻頁約 1 秒後才真的寫檔（結束程式時會立刻寫）
         self.save_due = Some(Instant::now() + Duration::from_millis(1000));
-    }
-
-    fn remember_preferences(&mut self) {
-        self.state.spread = Some(self.spread);
-        self.state.rtl = Some(self.rtl);
-        self.state.cover_alone = Some(self.cover_alone);
-        self.state.fit = Some(self.fit);
-        self.state.sort_key = Some(self.sort.key);
-        self.state.sort_asc = Some(self.sort.asc);
     }
 
     // ── 閱讀 ──
@@ -5584,7 +5628,7 @@ impl App {
             };
             let slot = match result {
                 Ok(mut page) if !page.frames.is_empty() => {
-                    if self.state.continuous_reading {
+                    if self.continuous_reading {
                         let frame_bytes = |frames: &[(egui::ColorImage, Duration)]| {
                             frames
                                 .iter()
@@ -5614,6 +5658,8 @@ impl App {
                     let dimensions = page
                         .original_size
                         .unwrap_or_else(|| egui::vec2(w as f32, h as f32));
+                    let raw = page.uncropped_size.unwrap_or(dimensions);
+                    self.spread_layout.record(index, raw.x > raw.y);
                     self.continuous.record_size(index, dimensions);
                     let keep_source =
                         self.state.resampling != Resampling::Linear && page.frames.len() == 1;
@@ -5652,6 +5698,7 @@ impl App {
                         file_info: page.file_info,
                         preview_only: page.preview_only,
                         original_size: page.original_size,
+                        uncropped_size: page.uncropped_size,
                         duration,
                         bytes,
                     })
@@ -5659,6 +5706,9 @@ impl App {
                 Ok(_) => Slot::Failed("沒有可顯示的畫格".to_string()),
                 Err(e) => Slot::Failed(e),
             };
+            if matches!(slot, Slot::Failed(_)) {
+                self.spread_layout.record(index, false);
+            }
             self.cache.insert(index, slot);
         }
         ctx.request_repaint(); // 還有沒處理完的，下一幀繼續
@@ -5682,6 +5732,7 @@ impl App {
                         request,
                         source,
                         tone: self.state.auto_tone,
+                        trim_margins: self.trim_margins,
                     };
                     if self.page_tx.send(job).is_ok() {
                         Slot::Pending(request)
@@ -5706,114 +5757,112 @@ impl App {
             .sum()
     }
 
-    /// 目前畫面上顯示哪幾頁（依閱讀順序，先看的在前）。
-    /// 資料夾模式以影片作為分界，每段連續圖片各自從第一張開始兩張配對。
+    /// Page order is independent of whether the reader paints right to left.
     fn current_pages(&self) -> Vec<usize> {
         let len = self.book_len();
         if len == 0 {
             return vec![];
         }
         let requested = self.page.min(len - 1);
-        if self.state.continuous_reading || !self.spread {
+        if self.continuous_reading || !self.spread {
             return vec![requested];
         }
-
-        // 普通資料夾：影片會切斷圖片配對；壓縮檔與 PDF 繼續使用一般連續配對。
-        if let Some(Book::Folder { files }) = &self.book {
-            let selected = &files[requested];
-            let media = &self.folder_media;
-            if let Some(media_pos) = media.iter().position(|entry| &entry.path == selected) {
-                let mut run_start = media_pos;
-                while run_start > 0 && media[run_start - 1].kind == EntryKind::Image {
-                    run_start -= 1;
-                }
-                let mut run_end = media_pos + 1;
-                while run_end < media.len() && media[run_end].kind == EntryKind::Image {
-                    run_end += 1;
-                }
-                let offset = media_pos - run_start;
-                let cover_is_alone = self.cover_alone && run_start == 0;
-                let group_start = if cover_is_alone {
-                    if offset == 0 {
-                        run_start
-                    } else {
-                        run_start + 1 + ((offset - 1) / 2) * 2
-                    }
-                } else {
-                    run_start + (offset / 2) * 2
-                };
-                let group_size = if cover_is_alone && group_start == run_start {
-                    1
-                } else {
-                    2
-                };
-                let group_end = (group_start + group_size).min(run_end);
-                let mut pages = Vec::new();
-                for entry in &media[group_start..group_end] {
-                    if let Some(index) = files.iter().position(|path| path == &entry.path) {
-                        pages.push(index);
-                    }
-                }
-                if !pages.is_empty() {
-                    return pages;
-                }
-            }
-        }
-
-        reader_layout::group_pages(requested, len, true, self.cover_alone)
+        self.spread_layout
+            .pages(requested, len, self.cover_alone, &self.spread_starts)
     }
 
-    fn visible_pages(&mut self, _ctx: &egui::Context) -> Vec<usize> {
+    fn visible_pages(&mut self, ctx: &egui::Context) -> Vec<usize> {
+        if self.spread && !self.continuous_reading {
+            if let Some(book) = &self.book {
+                self.spread_layout.resolve(
+                    ctx,
+                    book,
+                    self.book_path.as_deref(),
+                    self.page,
+                    self.cover_alone,
+                    &self.spread_starts,
+                );
+            }
+        }
         let pages = self.current_pages();
-        if !self.state.continuous_reading {
+        if !self.continuous_reading {
+            for &page in &pages {
+                self.request_page(page);
+            }
+            // A header probe can be inconclusive. Keep a jump's exact target
+            // until its preceding candidate has actually been decoded.
             if let Some(&first) = pages.first() {
-                self.page = first;
-                for &page in &pages {
-                    self.request_page(page);
+                if !matches!(self.cache.get(&first), Some(Slot::Pending(_))) {
+                    self.page = first;
                 }
             }
         }
         pages
     }
 
-    fn go_next(&mut self, ctx: &egui::Context, manual: bool) {
-        if let (Some(Book::Folder { files }), Some(dir)) = (&self.book, self.book_path.clone()) {
-            let files = files.clone();
-            let current = files.get(self.page).cloned();
-            if let Some(current) = current {
-                let pos = self
-                    .folder_media
-                    .iter()
-                    .position(|entry| entry.path == current);
-                if let Some(pos) = pos {
-                    let current_group = self.visible_pages(ctx);
-                    let last_path = current_group
-                        .last()
-                        .and_then(|i| files.get(*i))
-                        .cloned()
-                        .unwrap_or(current);
-                    let last_pos = self
-                        .folder_media
-                        .iter()
-                        .position(|entry| entry.path == last_path)
-                        .unwrap_or(pos);
-                    if let Some(next) = self.folder_media.get(last_pos + 1).cloned() {
-                        if next.kind == EntryKind::Video {
-                            self.folder_media_pos = Some(last_pos + 1);
-                            self.open_video(next.path);
-                        } else if let Some(index) = files.iter().position(|path| path == &next.path)
-                        {
-                            self.seek_page(index);
-                        }
-                        return;
-                    }
-                }
-            }
-            let _ = dir;
+    fn regroup_from(&mut self, page: usize) {
+        if page == 0 || page >= self.book_len() || !self.spread || self.continuous_reading {
+            return;
         }
-        let n = self.visible_pages(ctx).len().max(1);
-        if self.page + n < self.book_len() {
-            self.seek_page(self.page + n);
+        self.spread_starts.insert(page);
+        self.seek_page(page);
+        self.remember_preferences();
+        self.save_due = Some(Instant::now() + Duration::from_secs(1));
+    }
+
+    fn reset_grouping(&mut self) {
+        self.spread_starts.clear();
+        self.remember_preferences();
+        self.save_due = Some(Instant::now() + Duration::from_secs(1));
+    }
+
+    // Do not cross a provisional pair on a rapid second key press: either
+    // of its pages may actually be a standalone landscape image.
+    fn turn_group(&mut self, ctx: &egui::Context) -> Option<(usize, usize)> {
+        let pages = self.visible_pages(ctx);
+        if self.spread
+            && !self.continuous_reading
+            && (self.spread_layout.waiting_for(self.page)
+                || pages
+                    .iter()
+                    .any(|p| matches!(self.cache.get(p), Some(Slot::Pending(_)))))
+        {
+            return None;
+        }
+        Some((*pages.first()?, *pages.last()?))
+    }
+
+    // Page indices count images only; a video at the boundary takes precedence
+    // over the next image. Avoid cloning the entire folder on every turn.
+    fn adjacent_video(&self, page: usize, forward: bool) -> Option<PathBuf> {
+        let Book::Folder { files } = self.book.as_ref()? else {
+            return None;
+        };
+        if !self.spread_layout.video_at(page + usize::from(forward)) {
+            return None;
+        }
+        let path = files.get(page)?;
+        let pos = self
+            .folder_media
+            .iter()
+            .position(|entry| entry.path == *path)?;
+        let index = if forward {
+            pos + 1
+        } else {
+            pos.checked_sub(1)?
+        };
+        let video = self.folder_media.get(index)?;
+        (video.kind == EntryKind::Video).then(|| video.path.clone())
+    }
+
+    fn go_next(&mut self, ctx: &egui::Context, manual: bool) {
+        let Some((_, last)) = self.turn_group(ctx) else {
+            return;
+        };
+        if let Some(path) = self.adjacent_video(last, true) {
+            self.open_video(path);
+        } else if last + 1 < self.book_len() {
+            self.seek_page(last + 1);
         } else {
             self.switch_book(true, manual);
         }
@@ -5836,53 +5885,17 @@ impl App {
     }
 
     fn go_prev(&mut self, ctx: &egui::Context) {
-        if let (Some(Book::Folder { files }), Some(_dir)) = (&self.book, self.book_path.clone()) {
-            let files = files.clone();
-            let current = files.get(self.page).cloned();
-            if let Some(current) = current {
-                if let Some(pos) = self
-                    .folder_media
-                    .iter()
-                    .position(|entry| entry.path == current)
-                {
-                    let current_group = self.visible_pages(ctx);
-                    let first_path = current_group
-                        .first()
-                        .and_then(|i| files.get(*i))
-                        .cloned()
-                        .unwrap_or(current);
-                    let first_pos = self
-                        .folder_media
-                        .iter()
-                        .position(|entry| entry.path == first_path)
-                        .unwrap_or(pos);
-                    if first_pos > 0 {
-                        let prev = self.folder_media[first_pos - 1].clone();
-                        if prev.kind == EntryKind::Video {
-                            self.folder_media_pos = Some(first_pos - 1);
-                            self.open_video(prev.path);
-                        } else if let Some(index) = files.iter().position(|path| path == &prev.path)
-                        {
-                            self.seek_page(index);
-                        }
-                        return;
-                    }
-                    self.switch_book(false, true);
-                    return;
-                }
-            }
-        }
-        let p = self.page;
-        if p == 0 {
+        let Some((first, _)) = self.turn_group(ctx) else {
+            return;
+        };
+        if let Some(path) = self.adjacent_video(first, false) {
+            self.open_video(path);
+        } else if first > 0 {
+            // Resolve the group containing the immediately preceding page.
+            self.seek_page(first - 1);
+        } else {
             self.switch_book(false, true);
-            return;
         }
-        if !self.spread || self.state.continuous_reading {
-            self.seek_page(p - 1);
-            return;
-        }
-        self.page = reader_layout::previous_group_start(p, self.book_len(), true, self.cover_alone)
-            .unwrap_or(p - 1);
     }
 
     /// 和目前這本同層的所有「書」（依目前排序）：
@@ -6087,7 +6100,7 @@ impl App {
                 self.recycle_result = None;
                 match result {
                     Ok(()) => {
-                        self.state.read_works.remove(&path);
+                        self.state.forget_recycled_work(&path);
                         self.validated_read.remove(&path);
                         self.state.save();
                         if let Some(name) = path.file_name() {
@@ -7340,10 +7353,23 @@ fn paint_pages(
         }
         prev_rect = Some(rect);
         if magnifier {
-            if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
-                let lens_size = egui::vec2(190.0, 150.0);
-                let lens = egui::Rect::from_min_size(pos + egui::vec2(18.0, 18.0), lens_size)
-                    .intersect(area);
+            if let Some(pos) =
+                pointer.filter(|p| rect.contains(*p) && painter.clip_rect().contains(*p))
+            {
+                // Keep the lens above the adjacent page and inside the visible reader.
+                let bounds = painter.clip_rect().shrink(2.0);
+                if !bounds.is_positive() {
+                    return;
+                }
+                let lens = reader_tools::lens_rect(pos, bounds);
+                let top = painter
+                    .ctx()
+                    .layer_painter(egui::LayerId::new(
+                        egui::Order::Middle,
+                        egui::Id::new("reader_lens"),
+                    ))
+                    .with_clip_rect(painter.clip_rect());
+                let painter = &top;
                 let factor = 2.5;
                 let uw = (lens.width() / (rect.width() * factor)).min(1.0);
                 let vh = (lens.height() / (rect.height() * factor)).min(1.0);
@@ -7363,6 +7389,16 @@ fn paint_pages(
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A close can race the OS trash callback. Flush the result before exit.
+        if let Some(rx) = self.recycle_result.take() {
+            if let Ok((path, Ok(()))) = rx.recv() {
+                self.state.forget_recycled_work(&path);
+                self.state.save();
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_loading(ctx);
         self.poll_thumbs(ctx);
@@ -7391,11 +7427,12 @@ impl eframe::App for App {
         }
 
         let sort_before = self.sort;
-        let preferences_before = (self.spread, self.rtl, self.cover_alone, self.fit, self.sort);
+        let preferences_before = (self.reading_preferences(), self.sort);
         let resampling_before = self.state.resampling;
         let tone_before = self.state.auto_tone;
+        let trim_before = self.trim_margins;
         let browsing = self.book.is_none() && self.video_player.is_none() && self.loading.is_none();
-        let continuous_before = self.state.continuous_reading && self.book.is_some();
+        let continuous_before = self.continuous_reading && self.book.is_some();
 
         // ── 鍵盤 ──
         // 正在搜尋框 / 間隔輸入框打字時，字母、空白、Backspace、←/→ 等按鍵留給文字輸入
@@ -7790,7 +7827,8 @@ impl eframe::App for App {
             self.update_animation_clock(visible_ready);
         }
         let mut repaint_in: Option<Duration> = None;
-        let mut pending = false;
+        let mut pending =
+            self.spread && !continuous_before && self.spread_layout.waiting_for(self.page);
         for i in &order {
             match self.cache.get(i) {
                 Some(Slot::Ready(p)) => {
@@ -8037,7 +8075,7 @@ impl eframe::App for App {
                                     [(false, "逐頁閱讀"), (true, "直向連續捲動")]
                                 {
                                     let choice = ui.radio(
-                                        self.state.continuous_reading == continuous,
+                                        self.continuous_reading == continuous,
                                         tr(lang, label),
                                     );
                                     if choice.clicked() {
@@ -8046,8 +8084,17 @@ impl eframe::App for App {
                                     }
                                 }
                             });
-                            let paged_controls =
-                                !self.state.continuous_reading || self.book.is_none();
+                            if ui
+                                .add_enabled(
+                                    self.book.is_some(),
+                                    egui::Button::new(tr(lang, "重設此作品閱讀設定")),
+                                )
+                                .clicked()
+                            {
+                                self.reset_book_preferences(ctx);
+                                ui.close_menu();
+                            }
+                            let paged_controls = !self.continuous_reading || self.book.is_none();
                             ui.add_enabled(
                                 paged_controls,
                                 egui::Checkbox::new(&mut self.spread, tr(lang, "雙頁並排  (S)")),
@@ -8182,6 +8229,7 @@ impl eframe::App for App {
                                     },
                                 );
                             });
+                            ui.checkbox(&mut self.trim_margins, tr(lang, "自動裁白邊"));
                             ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
                             ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
                             ui.separator();
@@ -8301,7 +8349,7 @@ impl eframe::App for App {
                                 ui.close_menu();
                             }
                         });
-                        if self.state.continuous_reading && self.book.is_some() {
+                        if self.continuous_reading && self.book.is_some() {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -8587,7 +8635,7 @@ impl eframe::App for App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if self.book.is_some() && self.video_player.is_none() {
-                                let is_cont = self.state.continuous_reading;
+                                let is_cont = self.continuous_reading;
                                 if icons::mode_chip(
                                     ui,
                                     tr(lang, "連續"),
@@ -8786,7 +8834,7 @@ impl eframe::App for App {
                         if overlay_blocks_input {
                             ui.disable();
                         }
-                        if self.state.continuous_reading {
+                        if self.continuous_reading {
                             if let Some(book) = self.book.as_ref() {
                                 let previous = self.state.continuous_toc;
                                 let target = self.continuous.toc.show(
@@ -8794,8 +8842,8 @@ impl eframe::App for App {
                                     book,
                                     self.book_path.as_deref(),
                                     self.page,
-                                    &mut self.state.continuous_toc,
-                                    self.state.language,
+                                    &mut self.state,
+                                    &self.cache,
                                 );
                                 if self.state.continuous_toc != previous {
                                     self.save_due = Some(Instant::now() + Duration::from_secs(1));
@@ -8947,7 +8995,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         let has_book = self.book.is_some();
-        let continuous = self.state.continuous_reading && has_book;
+        let continuous = self.continuous_reading && has_book;
         let mut nav: Option<Nav> = None;
         let mut presented = Vec::new();
         if show_file_info != file_info_before {
@@ -8955,9 +9003,16 @@ impl eframe::App for App {
             self.state.save();
         }
         let resampling = self.state.resampling;
-        if resampling != resampling_before || self.state.auto_tone != tone_before {
+        if resampling != resampling_before
+            || self.state.auto_tone != tone_before
+            || self.trim_margins != trim_before
+        {
             self.state.save();
+            if self.trim_margins != trim_before {
+                self.paged_scroll_position = None;
+            }
             if self.state.auto_tone != tone_before
+                || self.trim_margins != trim_before
                 || (resampling == Resampling::Linear) != (resampling_before == Resampling::Linear)
             {
                 self.reset_pages();
@@ -9084,8 +9139,11 @@ impl eframe::App for App {
                 let wheel_zoom =
                     ctx.input(|input| reader_zoom_wheel(input, panel, overlay_blocks_input));
                 let spread_enabled = self.spread;
-                let cover_blank =
-                    spread_enabled && self.cover_alone && matches!(frames.as_slice(), [(0, ..)]);
+                let cover_blank = spread_enabled
+                    && self.cover_alone
+                    && self.spread_layout.has_cover()
+                    && !self.spread_layout.is_wide(0)
+                    && matches!(frames.as_slice(), [(0, ..)]);
                 let rotation = self.rotation;
                 let page_sizes = |fit: Fit| {
                     frames.iter().map(move |(_, texture, original_size)| {
@@ -9170,6 +9228,7 @@ impl eframe::App for App {
                 } else {
                     let area = egui::ScrollArea::both()
                         .id_salt(PAGED_READER_SCROLL)
+                        .drag_to_scroll(!overlay_blocks_input)
                         .auto_shrink([false, false]);
                     let shown_position = Some((self.page, rotation));
                     if !(pending && errors.is_empty())
@@ -9201,13 +9260,28 @@ impl eframe::App for App {
                             },
                             &mut presented,
                         );
-                        nav = mouse_page_nav(
-                            response.clicked_by(egui::PointerButton::Primary),
-                            response.clicked_by(egui::PointerButton::Secondary),
-                            self.state.mouse_left_button_next,
-                        );
-                        if response.clicked_by(egui::PointerButton::Middle) {
-                            toggle_magnifier = true;
+                        if !overlay_blocks_input {
+                            if reader_tools::needs_pan(size, viewport) {
+                                // The scroll area handles drag and inertia. Ignore both
+                                // page buttons even on a short drag classified as a click.
+                                if response.contains_pointer() {
+                                    let dragging = ctx.input(|i| i.pointer.primary_down());
+                                    ctx.set_cursor_icon(if dragging {
+                                        egui::CursorIcon::Grabbing
+                                    } else {
+                                        egui::CursorIcon::Grab
+                                    });
+                                }
+                            } else {
+                                nav = mouse_page_nav(
+                                    response.clicked_by(egui::PointerButton::Primary),
+                                    response.clicked_by(egui::PointerButton::Secondary),
+                                    self.state.mouse_left_button_next,
+                                );
+                            }
+                            if response.clicked_by(egui::PointerButton::Middle) {
+                                toggle_magnifier = true;
+                            }
                         }
                     });
                     restore_ui_style(ui, previous_style);
@@ -9249,7 +9323,7 @@ impl eframe::App for App {
                                     name: &name,
                                     page: Some((*page, book.len())),
                                     file: image.file_info,
-                                    dimensions: Some(size),
+                                    dimensions: image.uncropped_size.or(Some(size)),
                                     zoom: Some(shown_width / size.x),
                                 }
                             };
@@ -9413,7 +9487,7 @@ impl eframe::App for App {
             self.confirm_finish(ctx);
         }
 
-        let preferences_after = (self.spread, self.rtl, self.cover_alone, self.fit, self.sort);
+        let preferences_after = (self.reading_preferences(), self.sort);
         if preferences_after != preferences_before {
             self.remember_preferences();
             self.save_due = Some(Instant::now() + Duration::from_millis(1000));
@@ -9460,7 +9534,7 @@ impl eframe::App for App {
                     book: self.book_path.clone(),
                     pages: pages.clone(),
                     reverse: self.playback == Playback::Reverse,
-                    spread: self.spread && !self.state.continuous_reading,
+                    spread: self.spread && !self.continuous_reading,
                 };
                 if self.playback_key.as_ref() != Some(&key) {
                     self.playback_key = Some(key);
@@ -9468,9 +9542,12 @@ impl eframe::App for App {
                     self.animation_clock = AnimationClock::new(self.page);
                 }
 
-                let ready = pages
-                    .iter()
-                    .all(|i| !matches!(self.cache.get(i), None | Some(Slot::Pending(_))));
+                let ready = !(self.spread
+                    && !self.continuous_reading
+                    && self.spread_layout.waiting_for(self.page))
+                    && pages
+                        .iter()
+                        .all(|i| !matches!(self.cache.get(i), None | Some(Slot::Pending(_))));
                 if ready {
                     let now = Instant::now();
                     if self.playback_due.is_some_and(|due| now >= due) {
@@ -9491,7 +9568,7 @@ impl eframe::App for App {
                                 _ => None,
                             })
                             .max();
-                        let spread_interval = if self.spread && !self.state.continuous_reading {
+                        let spread_interval = if self.spread && !self.continuous_reading {
                             self.playback_interval.saturating_mul(2)
                         } else {
                             self.playback_interval
@@ -9528,7 +9605,7 @@ impl eframe::App for App {
         }
         if self.book.is_some()
             && self.page != self.saved_page
-            && (!self.state.continuous_reading || !self.continuous.has_seek())
+            && (!self.continuous_reading || !self.continuous.has_seek())
         {
             self.persist();
         }

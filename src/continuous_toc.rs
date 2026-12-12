@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     display_name, egui, image_thumbnail, load_page_bytes, render_pdf_page, theme, tr, Book,
-    Language, PageSource, Rotation, THUMB_GEN_SIDE,
+    PageSource, Rotation, THUMB_GEN_SIDE,
 };
 
 const THUMB_ROW_HEIGHT: f32 = 142.0;
@@ -72,8 +72,9 @@ pub(crate) struct ContinuousToc {
     jobs: Sender<ThumbnailJob>,
     results: Receiver<ThumbnailResult>,
     generation: u64,
-    // Keep a single job in flight so jumping elsewhere never leaves a backlog for old rows.
-    awaiting_thumbnail: bool,
+    // One job for the sidebar. The fullscreen grid can feed the worker a
+    // short batch without waiting for a new UI frame between every thumbnail.
+    in_flight: Vec<(u64, usize)>,
     thumbnails: HashMap<usize, Option<egui::TextureHandle>>,
     visible_rows: Option<VisibleRows>,
     rotation: Rotation,
@@ -105,7 +106,7 @@ impl ContinuousToc {
             jobs,
             results,
             generation: 0,
-            awaiting_thumbnail: false,
+            in_flight: Vec::new(),
             thumbnails: HashMap::new(),
             visible_rows: None,
             rotation: Rotation::default(),
@@ -134,9 +135,10 @@ impl ContinuousToc {
         changed
     }
 
-    fn poll_thumbnail(&mut self, ctx: &egui::Context) {
-        if let Ok(result) = self.results.try_recv() {
-            self.awaiting_thumbnail = false;
+    pub(crate) fn poll_thumbnail(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.results.try_recv() {
+            self.in_flight
+                .retain(|id| *id != (result.generation, result.page));
             if result.generation == self.generation {
                 let texture = result.image.map(|image| {
                     ctx.load_texture(
@@ -164,10 +166,9 @@ impl ContinuousToc {
                 page,
                 source,
             });
-        if let Ok(job) = job {
-            self.awaiting_thumbnail = self.jobs.send(job).is_ok();
-        }
-        if !self.awaiting_thumbnail {
+        if job.is_ok_and(|job| self.jobs.send(job).is_ok()) {
+            self.in_flight.push((self.generation, page));
+        } else {
             self.thumbnails.insert(page, None);
             ctx.request_repaint();
         }
@@ -179,9 +180,11 @@ impl ContinuousToc {
         book: &Book,
         book_path: Option<&Path>,
         current_page: usize,
-        mode: &mut TocMode,
-        lang: Language,
+        settings: &mut crate::State,
+        cache: &HashMap<usize, crate::Slot>,
     ) -> Option<(usize, f32)> {
+        let lang = settings.language;
+        let mode = &mut settings.continuous_toc;
         ui.heading(tr(lang, "頁面目錄"));
         ui.horizontal(|ui| {
             ui.selectable_value(mode, TocMode::Thumbnails, tr(lang, "縮圖"));
@@ -213,7 +216,7 @@ impl ContinuousToc {
         self.poll_thumbnail(ui.ctx());
         let output = scroll.show_rows(ui, row_height, book.len(), |ui, rows| {
             if mode == TocMode::Thumbnails {
-                self.prepare_thumbnails(ui.ctx(), book, book_path, current_page, rows.clone());
+                self.prepare_thumbnails(ui.ctx(), book, book_path, current_page, rows.clone(), 1);
             } else {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             }
@@ -222,7 +225,22 @@ impl ContinuousToc {
                 let title = display_name(&book.name(page));
                 let selected = page == current_page;
                 let (response, image) = match mode {
-                    TocMode::Thumbnails => self.thumbnail_row(ui, page, selected, &title),
+                    TocMode::Thumbnails => {
+                        // A trimmed page uses the same coordinates in the TOC and reader.
+                        let trimmed = match cache.get(&page) {
+                            Some(crate::Slot::Ready(p)) if p.uncropped_size.is_some() => {
+                                Some(&p.frames[0].0)
+                            }
+                            _ => None,
+                        };
+                        self.thumbnail_row(
+                            ui,
+                            page,
+                            selected,
+                            &title,
+                            trimmed.or_else(|| self.thumbnail(page)),
+                        )
+                    }
                     TocMode::List => {
                         let label = format!("{}  {title}", page + 1);
                         let response = ui.add_sized(
@@ -248,28 +266,33 @@ impl ContinuousToc {
         output.inner
     }
 
-    fn prepare_thumbnails(
+    pub(crate) fn prepare_thumbnails(
         &mut self,
         ctx: &egui::Context,
         book: &Book,
         book_path: Option<&Path>,
         current_page: usize,
         rows: Range<usize>,
+        limit: usize,
     ) {
         let cached_rows =
             rows.start.saturating_sub(THUMB_CACHE_MARGIN)..rows.end + THUMB_CACHE_MARGIN;
         self.thumbnails.retain(|page, _| cached_rows.contains(page));
-        if self.awaiting_thumbnail {
-            return;
-        }
         let focused = rows.contains(&current_page).then_some(current_page);
-        let missing = focused
-            .into_iter()
-            .chain(rows)
-            .find(|page| !self.thumbnails.contains_key(page));
-        if let Some(page) = missing {
-            self.request_thumbnail(ctx, book, book_path, page);
+        for page in focused.into_iter().chain(rows) {
+            if self.in_flight.len() >= limit {
+                break;
+            }
+            if !self.thumbnails.contains_key(&page)
+                && !self.in_flight.contains(&(self.generation, page))
+            {
+                self.request_thumbnail(ctx, book, book_path, page);
+            }
         }
+    }
+
+    pub(crate) fn thumbnail(&self, page: usize) -> Option<&egui::TextureHandle> {
+        self.thumbnails.get(&page)?.as_ref()
     }
 
     fn thumbnail_row(
@@ -278,6 +301,7 @@ impl ContinuousToc {
         page: usize,
         selected: bool,
         title: &str,
+        texture: Option<&egui::TextureHandle>,
     ) -> (egui::Response, Option<egui::Rect>) {
         let (row, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(0.0), THUMB_ROW_HEIGHT),
@@ -310,7 +334,7 @@ impl ContinuousToc {
             egui::pos2(card.center().x, card.top() + 60.0),
             egui::vec2((card.width() - 8.0).max(0.0), 112.0),
         );
-        let image = if let Some(Some(texture)) = self.thumbnails.get(&page) {
+        let image = if let Some(texture) = texture {
             let size = self.rotation.size(texture.size_vec2());
             let scale = (preview.width() / size.x).min(preview.height() / size.y);
             let image = egui::Rect::from_center_size(preview.center(), size * scale);
@@ -405,6 +429,42 @@ fn follow_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_prioritizes_selection_and_bounds_pending_work_across_book_changes() {
+        let ctx = egui::Context::default();
+        let mut toc = ContinuousToc::new(ctx.clone());
+        let (jobs, requests) = mpsc::channel();
+        toc.jobs = jobs;
+        let book = Book::Folder {
+            files: vec!["page.jpg".into(); 1_000],
+        };
+        toc.prepare_thumbnails(&ctx, &book, None, 502, 500..540, 4);
+        toc.prepare_thumbnails(&ctx, &book, None, 502, 500..540, 4);
+        assert_eq!(
+            requests.try_iter().map(|job| job.page).collect::<Vec<_>>(),
+            [502, 500, 501, 503]
+        );
+        let (results, inbox) = mpsc::channel();
+        toc.results = inbox;
+        for &(generation, page) in &toc.in_flight {
+            results
+                .send(ThumbnailResult {
+                    generation,
+                    page,
+                    image: None,
+                })
+                .unwrap();
+        }
+        toc.reset();
+        toc.poll_thumbnail(&ctx);
+        assert!(toc.thumbnails.is_empty());
+        toc.prepare_thumbnails(&ctx, &book, None, 2, 0..10, 1);
+        assert_eq!(
+            requests.try_iter().map(|job| job.page).collect::<Vec<_>>(),
+            [2]
+        );
+    }
 
     #[test]
     fn viewport_only_requests_an_extra_frame_for_changes() {

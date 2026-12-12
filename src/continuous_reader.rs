@@ -200,7 +200,7 @@ impl App {
 
     pub(crate) fn seek_page(&mut self, page: usize) {
         self.page = page;
-        if self.state.continuous_reading {
+        if self.continuous_reading {
             self.continuous.seek_to(page);
         }
     }
@@ -440,7 +440,10 @@ impl App {
                         name: &display_name(&book.name(page)),
                         page: Some((page, book.len())),
                         file: image.file_info,
-                        dimensions: original_size.or(Some(texture.size_vec2())),
+                        dimensions: image
+                            .uncropped_size
+                            .or(original_size)
+                            .or(Some(texture.size_vec2())),
                         zoom: Some(scale),
                     }
                     .paint(ui.painter(), ui.clip_rect(), false, lang);
