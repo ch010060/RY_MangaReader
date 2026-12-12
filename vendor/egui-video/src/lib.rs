@@ -41,9 +41,9 @@ use std::time::UNIX_EPOCH;
 use subtitle::Subtitle;
 use timer::{Guard, Timer};
 
+#[cfg(any(windows, target_os = "macos"))]
+mod hwaccel;
 mod subtitle;
-#[cfg(target_os = "macos")]
-mod videotoolbox;
 
 #[cfg(feature = "from_bytes")]
 use tempfile::NamedTempFile;
@@ -246,8 +246,10 @@ pub enum PlayerState {
 /// Streams video.
 pub struct VideoStreamer {
     video_decoder: ffmpeg::decoder::Video,
-    #[cfg(target_os = "macos")]
-    vt: videotoolbox::Playback,
+    #[cfg(windows)]
+    converter: Option<FrameConverter>,
+    #[cfg(any(windows, target_os = "macos"))]
+    hw: hwaccel::Playback,
     video_stream_index: StreamIndex,
     player_state: Shared<PlayerState>,
     duration_ms: i64,
@@ -268,6 +270,8 @@ pub struct VideoStreamer {
 
 /// Streams audio.
 pub struct AudioStreamer {
+    #[cfg(windows)]
+    prefetch_ms: i64,
     video_elapsed_ms: Shared<i64>,
     audio_elapsed_ms: Shared<i64>,
     duration_ms: i64,
@@ -457,7 +461,7 @@ impl Player {
             if let Some(streamer) = streamer.upgrade() {
                 if let Some(mut streamer) = streamer.try_lock() {
                     if (streamer.player_state().get() == PlayerState::Playing)
-                        && streamer.primary_elapsed_ms().get() >= streamer.elapsed_ms().get()
+                        && streamer.ready_to_decode()
                     {
                         if !streamer.pump_pending() {
                             return;
@@ -496,7 +500,10 @@ impl Player {
 
         let video_timer_guard = self.video_timer.schedule_repeating(wait_duration, move || {
             play(&video_streamer_ref);
-            if !matches!(player_state.get(), PlayerState::Paused | PlayerState::Stopped) {
+            if !matches!(
+                player_state.get(),
+                PlayerState::Paused | PlayerState::Stopped
+            ) {
                 ctx.request_repaint();
             }
         });
@@ -1055,7 +1062,10 @@ impl Player {
         let audio_input_context = input(&self.input_path)?;
         let audio_stream_indices = get_stream_indices_of_type(&audio_input_context, Type::Audio);
         if audio_diagnostics_enabled() {
-            eprintln!("[audio] audio streams found: {}", audio_stream_indices.len());
+            eprintln!(
+                "[audio] audio streams found: {}",
+                audio_stream_indices.len()
+            );
         }
 
         let audio_streamer = if !audio_stream_indices.is_empty() {
@@ -1115,6 +1125,10 @@ impl Player {
             self.audio_write_active = Some(audio_write_active.clone());
             self.audio_stream_info = StreamInfo::from_total(audio_stream_indices.len());
             Some(AudioStreamer {
+                // Allow half an SDL callback of headroom for video timer jitter.
+                #[cfg(windows)]
+                prefetch_ms: i64::from(audio_device.0.spec().samples) * 500
+                    / i64::from(audio_device.0.spec().freq),
                 duration_ms: self.duration_ms,
                 player_state: self.player_state.clone(),
                 video_elapsed_ms: self.video_elapsed_ms.clone(),
@@ -1224,9 +1238,9 @@ impl Player {
         let audio_elapsed_ms = Shared::new(0);
         let player_state = Shared::new(PlayerState::Stopped);
 
-        #[cfg(target_os = "macos")]
-        let (video_decoder, vt) = videotoolbox::open(video_stream.parameters())?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos"))]
+        let (video_decoder, hw) = hwaccel::open(video_stream.parameters())?;
+        #[cfg(not(any(windows, target_os = "macos")))]
         let video_decoder =
             ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())?
                 .decoder()
@@ -1242,11 +1256,13 @@ impl Player {
         let duration_ms = timestamp_to_millisec(input_context.duration(), AV_TIME_BASE_RATIONAL); // in sec
 
         let stream_decoder = VideoStreamer {
+            #[cfg(windows)]
+            converter: None,
             apply_video_frame_fn: None,
             duration_ms,
             video_decoder,
-            #[cfg(target_os = "macos")]
-            vt,
+            #[cfg(any(windows, target_os = "macos"))]
+            hw,
             video_stream_index,
             _audio_elapsed_ms: audio_elapsed_ms.clone(),
             video_elapsed_ms: video_elapsed_ms.clone(),
@@ -1301,7 +1317,7 @@ impl Player {
             temp_file: None,
         };
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             // A damaged leading packet can precede a playable keyframe. Bound
             // retries on malformed streams and stop immediately on EOF.
@@ -1318,7 +1334,7 @@ impl Player {
                 retries -= 1;
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         loop {
             if let Ok(_texture_handle) = streamer.try_set_texture_handle() {
                 break;
@@ -1493,6 +1509,10 @@ pub trait Streamer: Send {
     fn elapsed_ms(&self) -> &Shared<i64>;
     /// The elapsed time of the primary streamer, in milliseconds.
     fn primary_elapsed_ms(&self) -> &Shared<i64>;
+    /// Whether the next frame is due, including any audio prefetch.
+    fn ready_to_decode(&self) -> bool {
+        self.primary_elapsed_ms().get() >= self.elapsed_ms().get()
+    }
     /// The total duration of the stream, in milliseconds.
     fn duration_ms(&self) -> i64;
     /// The streamer's decoder.
@@ -1607,8 +1627,8 @@ impl VideoStreamer {
 
     fn present_frame(&mut self, image: ColorImage, timestamp_ms: i64) {
         self.video_elapsed_ms.set(timestamp_ms);
-        #[cfg(target_os = "macos")]
-        if videotoolbox::diagnostics() {
+        #[cfg(any(windows, target_os = "macos"))]
+        if hwaccel::diagnostics() {
             eprintln!("[video] present_ms={timestamp_ms}");
         }
         if let Some(apply_video_frame_fn) = self.apply_video_frame_fn.as_mut() {
@@ -1655,8 +1675,8 @@ impl Streamer for VideoStreamer {
         let beginning_seek = beginning.rescale((1, 1), rescale::TIME_BASE);
         let _ = self.input_context.seek(beginning_seek, ..beginning_seek);
         self.video_decoder.0.flush();
-        #[cfg(target_os = "macos")]
-        self.vt.reset_seek();
+        #[cfg(any(windows, target_os = "macos"))]
+        self.hw.reset_seek();
         self.video_elapsed_ms.set(0);
         self.last_frame_timestamp_ms = None;
         self.presentation_origin_ms = None;
@@ -1667,8 +1687,8 @@ impl Streamer for VideoStreamer {
         self.processed_timestamp_ms = None;
     }
     fn prepare_seek(&mut self, target_ms: i64) {
-        #[cfg(target_os = "macos")]
-        self.vt.reset_seek();
+        #[cfg(any(windows, target_os = "macos"))]
+        self.hw.reset_seek();
         self.last_frame_timestamp_ms =
             Some(target_ms.saturating_sub(self.fallback_frame_duration_ms));
         self.pending_frame = None;
@@ -1678,7 +1698,7 @@ impl Streamer for VideoStreamer {
         self.playback_elapsed = std::time::Duration::ZERO;
         self.playback_last_tick = None;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn drop_frames(&mut self) -> Result<()> {
         // Seeking only needs timestamps. Leave discarded frames on the device.
         let frame = self.next_video_frame()?;
@@ -1686,7 +1706,7 @@ impl Streamer for VideoStreamer {
         self.video_elapsed_ms.set(timestamp_ms);
         Ok(())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn recieve_next_packet_until_frame(&mut self) -> Result<ColorImage> {
         loop {
             let frame = self.next_video_frame()?;
@@ -1696,7 +1716,7 @@ impl Streamer for VideoStreamer {
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn drop_frames(&mut self) -> Result<()> {
         match self.decode_frame() {
             Ok(frame) => {
@@ -1774,19 +1794,22 @@ impl Streamer for VideoStreamer {
         true
     }
     fn process_frame(&mut self, frame: Self::Frame) -> Result<Self::ProcessedFrame> {
-        // Playback and seeking can run on different threads. Keep each non-Send
-        // swscale context and its scratch frame local to the worker using it.
+        // Outside Windows keep each non-Send context local to its worker.
+        #[cfg(not(windows))]
         thread_local! {
             static CONVERTER: std::cell::RefCell<Option<FrameConverter>> =
                 const { std::cell::RefCell::new(None) };
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let mapped = self.readable_frame(&frame)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let pixels = mapped.as_ref().unwrap_or(&frame);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let pixels = &frame;
+        #[cfg(not(windows))]
         let image = CONVERTER.with_borrow_mut(|cache| convert_frame(cache, pixels))?;
+        #[cfg(windows)]
+        let image = convert_frame(&mut self.converter, pixels)?;
         let timestamp_ms = self.next_frame_timestamp_ms(&frame);
         self.processed_timestamp_ms = Some(timestamp_ms);
         Ok(image)
@@ -1796,6 +1819,16 @@ impl Streamer for VideoStreamer {
 impl Streamer for AudioStreamer {
     type Frame = Audio;
     type ProcessedFrame = ();
+    #[cfg(windows)]
+    fn ready_to_decode(&self) -> bool {
+        self.video_elapsed_ms.get().saturating_add(self.prefetch_ms) >= self.audio_elapsed_ms.get()
+    }
+    #[cfg(windows)]
+    fn prepare_seek(&mut self, _target_ms: i64) {
+        self.pending_audio_samples.clear();
+        self.pending_audio_offset = 0;
+        self.audio_flush_requested.store(true, Ordering::Release);
+    }
     fn stream_type(&self) -> Type {
         Type::Audio
     }
@@ -2143,9 +2176,19 @@ fn is_ffmpeg_incomplete_error(error: &anyhow::Error) -> bool {
 }
 
 struct FrameConverter {
+    #[cfg(windows)]
+    planar: Option<(Context, Video)>,
     scaler: Context,
     output: Video,
 }
+
+// SAFETY: these CPU swscale contexts and their frames are exclusively owned,
+// have no thread-affine callbacks and finish all slices before returning.
+// VideoStreamer serializes playback and seeks via its mutex. Keep the converter
+// on that stream: freeing slice workers from Windows TLS teardown can deadlock
+// while joining threads under the loader lock.
+#[cfg(windows)]
+unsafe impl Send for FrameConverter {}
 
 impl FrameConverter {
     fn new(frame: &Video, format: Pixel) -> Result<Self> {
@@ -2159,24 +2202,69 @@ impl FrameConverter {
             } else {
                 Flags::BILINEAR
             };
+        let input = frame.format();
+        // On x86, swscale's direct NV12 conversion interpolates chroma
+        // differently. Repacking first also enables its faster planar SIMD path.
+        #[cfg(windows)]
+        let planar = if input == Pixel::NV12 {
+            Some((
+                Context::get(input, w, h, Pixel::YUV420P, w, h, Flags::BILINEAR)?,
+                Video::empty(),
+            ))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let input = if planar.is_some() {
+            Pixel::YUV420P
+        } else {
+            input
+        };
+        let standard = || Context::get(input, w, h, format, w, h, flags);
+        #[cfg(windows)]
+        let scaler = if input == Pixel::P010LE && w.saturating_mul(h) >= 3840 * 2160 {
+            use ffmpeg::software::scaling::context::Definition;
+            let src = Definition {
+                format: input,
+                width: w,
+                height: h,
+            };
+            Context::get_threaded(src, Definition { format, ..src }, Flags::BILINEAR, 4)
+                .or_else(|_| standard())?
+        } else {
+            standard()?
+        };
+        #[cfg(not(windows))]
+        let scaler = standard()?;
         Ok(Self {
-            scaler: Context::get(frame.format(), w, h, format, w, h, flags)?,
+            #[cfg(windows)]
+            planar,
+            scaler,
             output: Video::empty(),
         })
     }
 
     fn matches(&self, frame: &Video) -> bool {
         let input = self.scaler.input();
+        #[cfg(windows)]
+        let input = self.planar.as_ref().map_or(input, |(ctx, _)| ctx.input());
         (input.format, input.width, input.height) == (frame.format(), frame.width(), frame.height())
     }
 
     fn convert(&mut self, frame: &Video) -> Result<ColorImage> {
+        #[cfg(windows)]
+        let frame = if let Some((scaler, planar)) = &mut self.planar {
+            scaler.run(frame, planar)?;
+            &*planar
+        } else {
+            frame
+        };
         self.scaler.run(frame, &mut self.output)?;
         let (w, h) = (frame.width() as usize, frame.height() as usize);
         let data = self.output.data(0);
         let stride = self.output.stride(0);
         if self.output.format() == Pixel::RGBA {
-            // Only opaque YUV420P or NV12 enters this path. Alpha is always 255.
+            // Only opaque YUV inputs enter this path. Alpha is always 255.
             if stride != w * 4 {
                 anyhow::bail!("Unexpected RGBA stride");
             }
@@ -2205,7 +2293,8 @@ fn convert_frame(cache: &mut Option<FrameConverter>, frame: &Video) -> Result<Co
     // output. Other formats (including video with alpha) keep RGB24 semantics.
     if cache.is_none()
         && (frame.format() == Pixel::YUV420P
-            || (cfg!(target_os = "macos") && frame.format() == Pixel::NV12))
+            || (cfg!(any(windows, target_os = "macos")) && frame.format() == Pixel::NV12)
+            || (cfg!(windows) && frame.format() == Pixel::P010LE))
         && frame.width() % 16 == 0
         && frame.height() % 2 == 0
     {

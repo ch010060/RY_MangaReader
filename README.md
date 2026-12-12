@@ -230,6 +230,7 @@ SHA-256: 153DF0EDA2FBFEC6ECB566E7A6E9F7D8E73330E3A864B0D20C4B229DDAD3C189
 ### FFmpeg 與 SDL2
 
 - Windows x64 使用 FFmpeg 7.1.5 靜態連結。
+- Windows 會在裝置和片源支援時使用 D3D11VA 硬解 H.264、HEVC 和 VP9。全範圍色彩及不支援的格式沿用軟解。硬解失敗時，播放器會嘗試從原播放位置切回軟解。[診斷與停用方式](BUILDING.md#d3d11va)
 - FFmpeg 採 LGPL 2.1-or-later 授權建置，未啟用 GPL、nonfree 及 version3。
 - SDL2 由 `egui-video` 的 bundled 設定建置。
 - Windows 建置使用 vcpkg 的 `x64-windows-static-md` triplet 與 FFmpeg overlay port。

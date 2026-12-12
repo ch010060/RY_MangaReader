@@ -18,6 +18,8 @@ pub struct Context {
 
     input: Definition,
     output: Definition,
+    #[cfg(windows)]
+    threaded: bool,
 }
 
 impl Context {
@@ -59,6 +61,8 @@ impl Context {
             if !ptr.is_null() {
                 Ok(Context {
                     ptr,
+                    #[cfg(windows)]
+                    threaded: false,
 
                     input: Definition {
                         format: src_format,
@@ -75,6 +79,52 @@ impl Context {
             } else {
                 Err(Error::InvalidData)
             }
+        }
+    }
+
+    /// Configure slice workers before initialization. sws_getContext does
+    /// both steps at once, before callers can set the thread count.
+    #[cfg(windows)]
+    pub fn get_threaded(
+        input: Definition,
+        output: Definition,
+        flags: Flags,
+        threads: u32,
+    ) -> Result<Self, Error> {
+        unsafe {
+            let ptr = sws_alloc_context();
+            if ptr.is_null() {
+                return Err(Error::Other {
+                    errno: libc::ENOMEM,
+                });
+            }
+            // Own the context immediately so any option failure also frees it.
+            let context = Self {
+                ptr,
+                input,
+                output,
+                threaded: true,
+            };
+            for (key, value) in [
+                (c"srcw", input.width as i64),
+                (c"srch", input.height as i64),
+                (c"dstw", output.width as i64),
+                (c"dsth", output.height as i64),
+                (c"src_format", AVPixelFormat::from(input.format) as i64),
+                (c"dst_format", AVPixelFormat::from(output.format) as i64),
+                (c"sws_flags", flags.bits() as i64),
+                (c"threads", threads as i64),
+            ] {
+                let ret = av_opt_set_int(ptr.cast(), key.as_ptr(), value, 0);
+                if ret < 0 {
+                    return Err(Error::from(ret));
+                }
+            }
+            let ret = sws_init_context(ptr, ptr::null_mut(), ptr::null_mut());
+            if ret < 0 {
+                return Err(Error::from(ret));
+            }
+            Ok(context)
         }
     }
 
@@ -154,6 +204,16 @@ impl Context {
         }
 
         unsafe {
+            // Only the whole-frame API dispatches the slice workers.
+            #[cfg(windows)]
+            if self.threaded {
+                let ret = sws_scale_frame(self.as_mut_ptr(), output.as_mut_ptr(), input.as_ptr());
+                return if ret < 0 {
+                    Err(Error::from(ret))
+                } else {
+                    Ok(())
+                };
+            }
             let rows = sws_scale(
                 self.as_mut_ptr(),
                 (*input.as_ptr()).data.as_ptr() as *const *const _,
