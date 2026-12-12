@@ -42,6 +42,8 @@ use subtitle::Subtitle;
 use timer::{Guard, Timer};
 
 mod subtitle;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
 
 #[cfg(feature = "from_bytes")]
 use tempfile::NamedTempFile;
@@ -244,6 +246,8 @@ pub enum PlayerState {
 /// Streams video.
 pub struct VideoStreamer {
     video_decoder: ffmpeg::decoder::Video,
+    #[cfg(target_os = "macos")]
+    vt: videotoolbox::Playback,
     video_stream_index: StreamIndex,
     player_state: Shared<PlayerState>,
     duration_ms: i64,
@@ -1220,9 +1224,13 @@ impl Player {
         let audio_elapsed_ms = Shared::new(0);
         let player_state = Shared::new(PlayerState::Stopped);
 
-        let video_context =
-            ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())?;
-        let video_decoder = video_context.decoder().video()?;
+        #[cfg(target_os = "macos")]
+        let (video_decoder, vt) = videotoolbox::open(video_stream.parameters())?;
+        #[cfg(not(target_os = "macos"))]
+        let video_decoder =
+            ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())?
+                .decoder()
+                .video()?;
         let avg_frame_rate = video_stream.avg_frame_rate();
         let real_frame_rate = video_stream.rate();
         let framerate = select_frame_rate(avg_frame_rate, real_frame_rate);
@@ -1237,6 +1245,8 @@ impl Player {
             apply_video_frame_fn: None,
             duration_ms,
             video_decoder,
+            #[cfg(target_os = "macos")]
+            vt,
             video_stream_index,
             _audio_elapsed_ms: audio_elapsed_ms.clone(),
             video_elapsed_ms: video_elapsed_ms.clone(),
@@ -1291,6 +1301,24 @@ impl Player {
             temp_file: None,
         };
 
+        #[cfg(target_os = "macos")]
+        {
+            // A damaged leading packet can precede a playable keyframe. Bound
+            // retries on malformed streams and stop immediately on EOF.
+            let mut retries = 32;
+            while let Err(error) = streamer.try_set_texture_handle() {
+                if retries == 0
+                    || !matches!(
+                        error.downcast_ref::<ffmpeg::Error>(),
+                        Some(ffmpeg::Error::InvalidData)
+                    )
+                {
+                    return Err(error);
+                }
+                retries -= 1;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         loop {
             if let Ok(_texture_handle) = streamer.try_set_texture_handle() {
                 break;
@@ -1579,6 +1607,10 @@ impl VideoStreamer {
 
     fn present_frame(&mut self, image: ColorImage, timestamp_ms: i64) {
         self.video_elapsed_ms.set(timestamp_ms);
+        #[cfg(target_os = "macos")]
+        if videotoolbox::diagnostics() {
+            eprintln!("[video] present_ms={timestamp_ms}");
+        }
         if let Some(apply_video_frame_fn) = self.apply_video_frame_fn.as_mut() {
             apply_video_frame_fn(image);
         }
@@ -1623,6 +1655,8 @@ impl Streamer for VideoStreamer {
         let beginning_seek = beginning.rescale((1, 1), rescale::TIME_BASE);
         let _ = self.input_context.seek(beginning_seek, ..beginning_seek);
         self.video_decoder.0.flush();
+        #[cfg(target_os = "macos")]
+        self.vt.reset_seek();
         self.video_elapsed_ms.set(0);
         self.last_frame_timestamp_ms = None;
         self.presentation_origin_ms = None;
@@ -1633,6 +1667,8 @@ impl Streamer for VideoStreamer {
         self.processed_timestamp_ms = None;
     }
     fn prepare_seek(&mut self, target_ms: i64) {
+        #[cfg(target_os = "macos")]
+        self.vt.reset_seek();
         self.last_frame_timestamp_ms =
             Some(target_ms.saturating_sub(self.fallback_frame_duration_ms));
         self.pending_frame = None;
@@ -1642,6 +1678,25 @@ impl Streamer for VideoStreamer {
         self.playback_elapsed = std::time::Duration::ZERO;
         self.playback_last_tick = None;
     }
+    #[cfg(target_os = "macos")]
+    fn drop_frames(&mut self) -> Result<()> {
+        // Seeking only needs timestamps. Leave discarded frames on the device.
+        let frame = self.next_video_frame()?;
+        let timestamp_ms = self.next_frame_timestamp_ms(&frame);
+        self.video_elapsed_ms.set(timestamp_ms);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn recieve_next_packet_until_frame(&mut self) -> Result<ColorImage> {
+        loop {
+            let frame = self.next_video_frame()?;
+            match self.process_frame(frame) {
+                Err(error) if self.retry_software(&error) => continue,
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     fn drop_frames(&mut self) -> Result<()> {
         match self.decode_frame() {
             Ok(frame) => {
@@ -1725,7 +1780,13 @@ impl Streamer for VideoStreamer {
             static CONVERTER: std::cell::RefCell<Option<FrameConverter>> =
                 const { std::cell::RefCell::new(None) };
         }
-        let image = CONVERTER.with_borrow_mut(|cache| convert_frame(cache, &frame))?;
+        #[cfg(target_os = "macos")]
+        let mapped = self.readable_frame(&frame)?;
+        #[cfg(target_os = "macos")]
+        let pixels = mapped.as_ref().unwrap_or(&frame);
+        #[cfg(not(target_os = "macos"))]
+        let pixels = &frame;
+        let image = CONVERTER.with_borrow_mut(|cache| convert_frame(cache, pixels))?;
         let timestamp_ms = self.next_frame_timestamp_ms(&frame);
         self.processed_timestamp_ms = Some(timestamp_ms);
         Ok(image)
@@ -2089,8 +2150,17 @@ struct FrameConverter {
 impl FrameConverter {
     fn new(frame: &Video, format: Pixel) -> Result<Self> {
         let (w, h) = (frame.width(), frame.height());
+        // NV12's default chroma interpolation differs from the original planar
+        // YUV420P to RGB24 path on widths such as 854. Match its chroma sampling.
+        let flags =
+            if cfg!(target_os = "macos") && frame.format() == Pixel::NV12 && format == Pixel::RGB24
+            {
+                Flags::POINT
+            } else {
+                Flags::BILINEAR
+            };
         Ok(Self {
-            scaler: Context::get(frame.format(), w, h, format, w, h, Flags::BILINEAR)?,
+            scaler: Context::get(frame.format(), w, h, format, w, h, flags)?,
             output: Video::empty(),
         })
     }
@@ -2106,7 +2176,7 @@ impl FrameConverter {
         let data = self.output.data(0);
         let stride = self.output.stride(0);
         if self.output.format() == Pixel::RGBA {
-            // Only opaque YUV420P enters this path. Alpha is always 255.
+            // Only opaque YUV420P or NV12 enters this path. Alpha is always 255.
             if stride != w * 4 {
                 anyhow::bail!("Unexpected RGBA stride");
             }
@@ -2134,7 +2204,8 @@ fn convert_frame(cache: &mut Option<FrameConverter>, frame: &Video) -> Result<Co
     // These dimensions enable swscale's AArch64 NEON path and packed RGBA
     // output. Other formats (including video with alpha) keep RGB24 semantics.
     if cache.is_none()
-        && frame.format() == Pixel::YUV420P
+        && (frame.format() == Pixel::YUV420P
+            || (cfg!(target_os = "macos") && frame.format() == Pixel::NV12))
         && frame.width() % 16 == 0
         && frame.height() % 2 == 0
     {

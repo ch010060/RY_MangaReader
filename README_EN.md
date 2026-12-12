@@ -225,7 +225,7 @@ For complete build instructions, see `BUILDING.md`.
 - Requirements: Xcode Command Line Tools, Rust, and the Homebrew packages `cmake`, `meson`, `ninja`, `nasm`, and `pkgconf`.
 - FFmpeg 7.1.5 is compiled from the source bundle in `release/` as a static LGPL build. As on Windows, GPL, nonfree, and version3 components are disabled.
 - Files can be opened from Finder by double-clicking or with **Open With**.
-- Difference from Windows: hardware decoding (VideoToolbox) is not enabled yet.
+- Playback automatically uses VideoToolbox for compatible H.264, HEVC and VP9 streams on supported Macs. Full-range video and unsupported formats use software decoding. If hardware decoding fails, the player retries in software at the current position. [Diagnostics and software override](BUILDING.md#videotoolbox)
 - Build and package: `./package-macos-arm64.sh`, which produces `dist/macos/RY_MangaReader.app`.
 
 See the macOS section of `BUILDING.md` for details.
