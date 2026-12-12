@@ -76,6 +76,7 @@ pub(crate) struct ContinuousToc {
     // short batch without waiting for a new UI frame between every thumbnail.
     in_flight: Vec<(u64, usize)>,
     thumbnails: HashMap<usize, Option<egui::TextureHandle>>,
+    aspects: Vec<(usize, [usize; 2])>,
     visible_rows: Option<VisibleRows>,
     rotation: Rotation,
     visible_slice: Option<(usize, Range<f32>)>,
@@ -108,6 +109,7 @@ impl ContinuousToc {
             generation: 0,
             in_flight: Vec::new(),
             thumbnails: HashMap::new(),
+            aspects: Vec::new(),
             visible_rows: None,
             rotation: Rotation::default(),
             visible_slice: None,
@@ -117,6 +119,7 @@ impl ContinuousToc {
     pub(crate) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.thumbnails.clear();
+        self.aspects.clear();
         self.visible_rows = None;
         self.rotation = Rotation::default();
         self.visible_slice = None;
@@ -135,12 +138,19 @@ impl ContinuousToc {
         changed
     }
 
+    pub(crate) fn share_aspects(&mut self, layout: &mut crate::reader_layout::SpreadLayout) {
+        for (index, size) in self.aspects.drain(..) {
+            layout.note_thumbnail(index, size);
+        }
+    }
+
     pub(crate) fn poll_thumbnail(&mut self, ctx: &egui::Context) {
         while let Ok(result) = self.results.try_recv() {
             self.in_flight
                 .retain(|id| *id != (result.generation, result.page));
             if result.generation == self.generation {
                 let texture = result.image.map(|image| {
+                    self.aspects.push((result.page, image.size));
                     ctx.load_texture(
                         format!("toc-page-{}", result.page),
                         image,

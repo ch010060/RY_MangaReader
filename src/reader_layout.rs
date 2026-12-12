@@ -13,13 +13,21 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 
+type Probes = mpsc::Receiver<Vec<(usize, Option<bool>)>>;
+
 #[derive(Default)]
 pub(crate) struct SpreadLayout {
+    pub(super) aspect_key: Option<crate::aspect_cache::AspectKey>,
+    pub(super) dirty: bool,
+    count: usize,
+    pending_turns: i32,
+    warm_started: bool,
+    warm: Option<mpsc::Receiver<Vec<(usize, bool)>>>,
     video_breaks: BTreeSet<usize>,
     wide: BTreeSet<usize>,
     unknown: BTreeSet<usize>,
     failed_probes: BTreeSet<usize>,
-    scan: Option<mpsc::Receiver<Vec<(usize, Option<bool>)>>>,
+    scan: Option<Probes>,
     lifetime: Arc<()>,
     waiting: Option<usize>,
 }
@@ -27,6 +35,7 @@ pub(crate) struct SpreadLayout {
 impl SpreadLayout {
     pub(crate) fn new(count: usize, media: &[FileEntry]) -> Self {
         let mut layout = Self {
+            count,
             unknown: (0..count).collect(),
             ..Default::default()
         };
@@ -55,9 +64,66 @@ impl SpreadLayout {
         self.wide.contains(&page)
     }
 
+    pub(super) fn known_aspects(&self) -> impl Iterator<Item = Option<bool>> + '_ {
+        (0..self.count).map(|page| {
+            (self.is_known(page) && !self.failed_probes.contains(&page)).then(|| self.is_wide(page))
+        })
+    }
+
+    pub(super) fn is_known(&self, page: usize) -> bool {
+        page < self.count && !self.unknown.contains(&page)
+    }
+
+    pub(super) fn defer_turn(&mut self, forward: bool) {
+        self.pending_turns = self
+            .pending_turns
+            .saturating_add(if forward { 1 } else { -1 });
+    }
+
+    pub(super) fn cancel_turns(&mut self) {
+        self.pending_turns = 0;
+    }
+
+    pub(super) fn has_turns(&self) -> bool {
+        self.pending_turns != 0
+    }
+
+    // A queued step never opens a video, switches books or finishes a work.
+    pub(super) fn deferred_target(&mut self, first: usize, last: usize) -> Option<usize> {
+        let next = match self.pending_turns.cmp(&0) {
+            std::cmp::Ordering::Greater if last + 1 < self.count && !self.video_at(last + 1) => {
+                last + 1
+            }
+            std::cmp::Ordering::Less if first > 0 && !self.video_at(first) => first - 1,
+            _ => {
+                self.cancel_turns();
+                return None;
+            }
+        };
+        self.pending_turns -= self.pending_turns.signum();
+        Some(next)
+    }
+
+    pub(super) fn note_thumbnail(&mut self, page: usize, [w, h]: [usize; 2]) {
+        if w != h && !self.is_known(page) {
+            self.record(page, w > h);
+        }
+    }
+
+    pub(super) fn decode_failed(&mut self, page: usize) {
+        // Permit navigation past the error without persisting a guess.
+        if self.unknown.remove(&page) {
+            self.failed_probes.insert(page);
+        }
+    }
+
     pub(crate) fn record(&mut self, page: usize, wide: bool) {
-        self.unknown.remove(&page);
-        self.failed_probes.remove(&page);
+        if page >= self.count {
+            return;
+        }
+        let was_unknown = self.unknown.remove(&page);
+        let failed = self.failed_probes.remove(&page);
+        self.dirty |= was_unknown || failed || self.is_wide(page) != wide;
         if wide {
             self.wide.insert(page);
         } else {
@@ -112,6 +178,71 @@ impl SpreadLayout {
         self.waiting == Some(page)
     }
 
+    // Background lookahead only reads short headers, never entire images.
+    // It is kept separate from a jump so a slow early file cannot block a seek.
+    pub(super) fn prefetch(&mut self, ctx: &egui::Context, book: &Book, path: Option<&Path>) {
+        if self.warm_started {
+            return;
+        }
+        self.warm_started = true;
+        const MAX_HEADERS: usize = 2048;
+        let sources: Vec<_> = self
+            .unknown
+            .iter()
+            .take(MAX_HEADERS)
+            .filter_map(|&i| Some((i, book.page_source(i, path).ok()?)))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.warm = Some(rx);
+        let ctx = ctx.clone();
+        let lifetime = Arc::downgrade(&self.lifetime);
+        std::thread::spawn(move || {
+            let mut zip = None;
+            let mut batch = Vec::new();
+            for (i, source) in sources {
+                if lifetime.strong_count() == 0 {
+                    return;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe(source, &mut zip, true)
+                }))
+                .ok()
+                .flatten();
+                if let Some(wide) = result {
+                    batch.push((i, wide));
+                }
+                if batch.len() >= 128 {
+                    if tx.send(std::mem::take(&mut batch)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            if !batch.is_empty() && tx.send(batch).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn poll_warm(&mut self) {
+        while let Some(rx) = &self.warm {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    for (i, wide) in batch {
+                        if !self.is_known(i) {
+                            self.record(i, wide);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.warm = None,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+    }
+
     // Sequential reading obtains dimensions from the normal page decoder.
     // A jump into an unvisited range only needs headers back to the nearest
     // boundary. Batch them to keep both memory and UI work bounded.
@@ -145,7 +276,7 @@ impl SpreadLayout {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.alone(page, cover) || self.unknown.contains(&page) {
+        if self.alone(page, cover) {
             return;
         }
         let floor = self.floor(page, cover, manual);
@@ -178,7 +309,7 @@ impl SpreadLayout {
                     return; // The book was closed or resorted.
                 }
                 let wide = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    is_landscape(source.ok()?, &mut zip)
+                    probe(source.ok()?, &mut zip, false)
                 }))
                 .ok()
                 .flatten();
@@ -194,12 +325,13 @@ impl SpreadLayout {
     }
 }
 
-fn is_landscape(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>) -> Option<bool> {
+fn probe(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>, short: bool) -> Option<bool> {
+    let limit = if short { 4096 } else { super::MAX_ENTRY_BYTES };
     match source {
         PageSource::File { path, .. } => {
             let file = File::open(path).ok()?;
             let size = file.metadata().ok()?.len();
-            landscape_header(file, size)
+            landscape_header(file.take(limit), size)
         }
         PageSource::ZipEntry { path, index } => {
             if zip.is_none() {
@@ -207,7 +339,7 @@ fn is_landscape(source: PageSource, zip: &mut Option<zip::ZipArchive<File>>) -> 
             }
             let entry = zip.as_mut()?.by_index(index).ok()?;
             let size = entry.size();
-            landscape_header(entry, size)
+            landscape_header(entry.take(limit), size)
         }
         PageSource::PdfPage { pdf, index } => {
             let (w, h) = pdf.pages().get(index)?.render_dimensions();
@@ -260,6 +392,77 @@ fn landscape_header(mut reader: impl Read, source_len: u64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_turns_keep_their_direction_and_cancel_opposites() {
+        let mut view = SpreadLayout::new(60, &[]);
+        for _ in 0..20 {
+            view.defer_turn(true);
+        }
+        for _ in 0..7 {
+            view.defer_turn(false);
+        }
+        for i in 0..13 {
+            assert_eq!(view.deferred_target(i, i), Some(i + 1));
+        }
+        assert!(!view.has_turns());
+        view.defer_turn(false);
+        assert_eq!(view.deferred_target(5, 6), Some(4));
+        view.defer_turn(true);
+        view.cancel_turns();
+        assert_eq!(view.deferred_target(5, 6), None);
+    }
+
+    #[test]
+    fn deferred_turns_stop_at_videos_and_book_boundaries() {
+        let mut view = layout(8, &[]);
+        view.video_breaks.insert(4);
+        for (first, forward) in [(0, false), (6, true), (2, true), (4, false)] {
+            view.defer_turn(forward);
+            view.defer_turn(forward);
+            assert_eq!(view.deferred_target(first, first + 1), None);
+            assert!(!view.has_turns());
+        }
+    }
+
+    #[test]
+    fn provisional_pair_waits_then_turns_forward_and_back_around_landscape() {
+        let mut view = SpreadLayout::new(6, &[]);
+        let manual = BTreeSet::new();
+        view.record(1, false);
+        let pair = view.pages(1, 6, true, &manual);
+        assert!(pair.iter().any(|&i| !view.is_known(i)));
+        view.defer_turn(true);
+        view.defer_turn(true);
+        view.record(2, true);
+        view.record(3, false);
+        view.record(4, false);
+        let mut current = 1;
+        for expected in [2, 3, 2, 1] {
+            if !view.has_turns() {
+                view.defer_turn(false);
+            }
+            let pages = view.pages(current, 6, true, &manual);
+            current = view
+                .deferred_target(pages[0], *pages.last().unwrap())
+                .unwrap();
+            assert_eq!(current, expected);
+        }
+    }
+
+    #[test]
+    fn early_header_index_can_turn_before_pixels_arrive_and_never_overrides_decoding() {
+        let mut view = SpreadLayout::new(6, &[]);
+        view.note_thumbnail(1, [120, 240]);
+        view.note_thumbnail(2, [240, 120]);
+        view.note_thumbnail(3, [128, 128]);
+        assert!(view.is_known(1) && view.is_wide(2));
+        assert!(!view.is_known(3)); // rounding a near-square thumbnail can hide a landscape
+        assert_eq!(view.pages(1, 6, true, &BTreeSet::new()), [1]);
+        view.record(2, false);
+        view.note_thumbnail(2, [240, 120]);
+        assert_eq!(view.pages(1, 6, true, &BTreeSet::new()), [1, 2]);
+    }
 
     fn layout(count: usize, wide: &[usize]) -> SpreadLayout {
         let mut layout = SpreadLayout::new(count, &[]);
@@ -361,6 +564,33 @@ mod tests {
     }
 
     #[test]
+    fn background_headers_resolve_a_distant_jump_without_overwriting_decoded_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait = dir.path().join("portrait.jpg");
+        let wide = dir.path().join("wide.jpg");
+        image::RgbImage::new(128, 256).save(&portrait).unwrap();
+        image::RgbImage::new(256, 128).save(&wide).unwrap();
+        let mut files = vec![portrait; 360];
+        files[132] = wide;
+        let book = Book::Folder { files };
+        let mut view = SpreadLayout::new(book.len(), &[]);
+        let ctx = egui::Context::default();
+        view.prefetch(&ctx, &book, None);
+        view.record(30, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while view.warm.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            view.poll_warm();
+        }
+        assert!(view.is_wide(30) && view.is_wide(132));
+        let manual = BTreeSet::new();
+        view.resolve(&ctx, &book, None, 345, true, &manual);
+        assert!(view.scan.is_none() && !view.waiting_for(345));
+        assert_eq!(view.pages(345, 360, true, &manual), [345, 346]);
+    }
+
+    #[test]
     fn cbz_probe_reuses_archive_and_reads_jpeg_headers_in_page_order() {
         use std::io::{Cursor, Write};
         let dir = tempfile::tempdir().unwrap();
@@ -386,7 +616,7 @@ mod tests {
                 path: path.clone(),
                 index,
             };
-            assert_eq!(is_landscape(page, &mut handle), Some(index == 1));
+            assert_eq!(probe(page, &mut handle, false), Some(index == 1));
         }
     }
 

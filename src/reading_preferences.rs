@@ -181,6 +181,7 @@ impl State {
     // Called after the OS confirms the move. Restarting a reading round or
     // marking a work read must never discard its layout.
     pub(super) fn forget_recycled_work(&mut self, path: &Path) {
+        self.aspect_cache.remove(path);
         self.book_preferences.remove(path);
         self.read_works.remove(path);
         self.clear_book_progress(&path.to_string_lossy());
@@ -221,7 +222,7 @@ impl App {
         self.cover_alone = p.cover_alone;
         self.fit = p.fit;
         self.trim_margins = p.trim;
-        *self.continuous_work.lock().unwrap() = None;
+        *self.page_work.lock().unwrap() = 0..0;
     }
 
     pub(super) fn reset_book_preferences(&mut self, ctx: &eframe::egui::Context) {
