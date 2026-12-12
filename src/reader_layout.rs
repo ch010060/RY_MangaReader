@@ -445,6 +445,12 @@ fn probe(source: PageSource, short: bool, wanted: &dyn Fn() -> bool) -> Option<b
             landscape_header(entry.take(limit), size)
         }
         PageSource::Stream(page) => {
+            let mut header = [0; 4096];
+            if let Some(size) = page.seven_prefix(&mut header, wanted) {
+                if let Some((w, h)) = display_dimensions(&header, size) {
+                    return Some(w > h);
+                }
+            }
             let bytes = page.read_while(wanted)?.ok()?;
             let (w, h) = display_dimensions(&bytes, bytes.len() as u64)?;
             Some(w > h)

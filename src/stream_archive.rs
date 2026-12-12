@@ -371,6 +371,22 @@ impl Page {
             .is_some_and(|r| r.workers() > 1 && r.groups[&self.group].len() == 1)
     }
 
+    pub(super) fn seven_prefix(&self, buf: &mut [u8], wanted: &dyn Fn() -> bool) -> Option<u64> {
+        let reader = self.reader.upgrade()?;
+        let Backend::Seven(index) = &reader.backend else {
+            return None;
+        };
+        if reader.groups[&self.group].len() != 1 {
+            return None;
+        }
+        let current = || !reader.cancel.load(SeqCst) && wanted();
+        let _permit = reader.seven_gate.enter(reader.workers(), false, &current)?;
+        reader.source.check().ok()?;
+        let size = index.prefix(&reader.source.path, self.group, self.ordinal, buf)?;
+        reader.source.check().ok()?;
+        current().then_some(size)
+    }
+
     pub(super) fn read(self) -> Result<Vec<u8>, String> {
         self.read_while(&|| true)
             .unwrap_or_else(|| Err("已取消".into()))
