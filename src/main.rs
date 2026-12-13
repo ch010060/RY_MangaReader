@@ -4602,9 +4602,74 @@ fn mouse_page_nav(left_clicked: bool, right_clicked: bool, left_button_next: boo
     })
 }
 
+fn paged_reader_clicks(response: &egui::Response, left_button_next: bool) -> (Option<Nav>, bool) {
+    // A menu can overlap the canvas. Only handle clicks owned by the canvas widget.
+    let nav = mouse_page_nav(
+        response.clicked_by(egui::PointerButton::Primary),
+        response.clicked_by(egui::PointerButton::Secondary),
+        left_button_next,
+    );
+    (nav, response.clicked_by(egui::PointerButton::Middle))
+}
+
 #[cfg(test)]
 mod mouse_page_tests {
     use super::*;
+
+    #[test]
+    fn foreground_clicks_neither_turn_pages_nor_toggle_the_magnifier() {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut reader = (None, false);
+            let mut menu_clicked = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::Area::new("menu".into())
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(20.0, 40.0))
+                    .show(ctx, |ui| {
+                        let item = ui.add_sized([120.0, 30.0], egui::Button::new("Settings"));
+                        menu_clicked = [Primary, Secondary, Middle]
+                            .into_iter()
+                            .any(|b| item.clicked_by(b));
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, response) =
+                        ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
+                    reader = paged_reader_clicks(&response, false);
+                });
+            });
+            (menu_clicked, reader)
+        };
+        let click = |pos, button| {
+            let event = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![event(true)]);
+            frame(vec![event(false)])
+        };
+        frame(vec![]);
+        for (button, expected) in [
+            (Primary, (Some(Nav::Previous), false)),
+            (Secondary, (Some(Nav::Next), false)),
+            (Middle, (None, true)),
+        ] {
+            assert_eq!(click(egui::pos2(60.0, 55.0), button), (true, (None, false)));
+            assert_eq!(click(egui::pos2(320.0, 200.0), button), (false, expected));
+        }
+    }
 
     #[test]
     fn mouse_mapping_defaults_and_restores_independently_of_spread_order() {
@@ -9468,7 +9533,8 @@ impl eframe::App for App {
                     .collect();
 
                 if fit == Fit::Window {
-                    let (rect, _) = ui.allocate_exact_size(panel.size(), egui::Sense::click());
+                    let (rect, response) =
+                        ui.allocate_exact_size(panel.size(), egui::Sense::click());
                     paint_pages(
                         ui.painter(),
                         rect,
@@ -9483,21 +9549,11 @@ impl eframe::App for App {
                         },
                         &mut presented,
                     );
-                    let (pos, left, middle, right) = ctx.input(|i| {
-                        (
-                            i.pointer.latest_pos(),
-                            i.pointer.button_clicked(egui::PointerButton::Primary),
-                            i.pointer.button_clicked(egui::PointerButton::Middle),
-                            i.pointer.button_clicked(egui::PointerButton::Secondary),
-                        )
-                    });
-                    if !overlay_blocks_input
-                        && pos.is_some_and(|p| panel.contains(p) && rect.contains(p))
-                    {
-                        nav = mouse_page_nav(left, right, self.state.mouse_left_button_next);
-                        if middle {
-                            toggle_magnifier = true;
-                        }
+                    if !overlay_blocks_input {
+                        let (turn, middle) =
+                            paged_reader_clicks(&response, self.state.mouse_left_button_next);
+                        nav = turn;
+                        toggle_magnifier |= middle;
                     }
                 } else {
                     let area = egui::ScrollArea::both()
@@ -9535,6 +9591,8 @@ impl eframe::App for App {
                             &mut presented,
                         );
                         if !overlay_blocks_input {
+                            let (turn, middle) =
+                                paged_reader_clicks(&response, self.state.mouse_left_button_next);
                             if reader_tools::needs_pan(size, viewport) {
                                 // The scroll area handles drag and inertia. Ignore both
                                 // page buttons even on a short drag classified as a click.
@@ -9547,15 +9605,9 @@ impl eframe::App for App {
                                     });
                                 }
                             } else {
-                                nav = mouse_page_nav(
-                                    response.clicked_by(egui::PointerButton::Primary),
-                                    response.clicked_by(egui::PointerButton::Secondary),
-                                    self.state.mouse_left_button_next,
-                                );
+                                nav = turn;
                             }
-                            if response.clicked_by(egui::PointerButton::Middle) {
-                                toggle_magnifier = true;
-                            }
+                            toggle_magnifier |= middle;
                         }
                     });
                     restore_ui_style(ui, previous_style);
