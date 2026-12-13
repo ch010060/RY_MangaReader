@@ -24,6 +24,7 @@ mod continuous_layout;
 mod continuous_reader;
 mod continuous_toc;
 mod file_info;
+mod halftone;
 mod icons;
 mod image_display;
 mod jpeg_thumb;
@@ -647,6 +648,7 @@ struct PageJob {
 struct PageEffects {
     trim_margins: bool,
     tone: AutoTone,
+    reduce_moire: bool,
 }
 
 impl PageEffects {
@@ -658,6 +660,11 @@ impl PageEffects {
             return false;
         }
         self.tone.apply(&mut page.frames);
+        if self.reduce_moire {
+            if let [(image, _)] = page.frames.as_mut_slice() {
+                return halftone::reduce_moire(image, wanted);
+            }
+        }
         wanted()
     }
 }
@@ -3330,6 +3337,9 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
         (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
         (Language::Japanese, "縮圖工作執行緒") => "サムネイルの処理スレッド数",
+        (Language::SimplifiedChinese, "抑制漫畫摩爾紋") => "抑制漫画摩尔纹",
+        (Language::English, "抑制漫畫摩爾紋") => "Reduce manga moiré",
+        (Language::Japanese, "抑制漫畫摩爾紋") => "漫画のモアレを軽減",
         (Language::SimplifiedChinese, "預讀頁數") => "预读页数",
         (Language::English, "預讀頁數") => "Pages to preload",
         (Language::Japanese, "預讀頁數") => "先読みページ数",
@@ -3967,6 +3977,7 @@ struct State {
     resampling: Resampling,
     prefetch_pages: Option<usize>,
     auto_tone: AutoTone,
+    reduce_moire: bool,
     thumbnail_mode: ThumbnailMode,
     thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
@@ -4113,6 +4124,7 @@ impl State {
                     }
                     "resampling" => st.resampling = Resampling::parse(v),
                     "auto_brightness" => st.auto_tone.brightness = v.parse().unwrap_or_default(),
+                    "reduce_moire" => st.reduce_moire = v == "true",
                     "auto_contrast" => st.auto_tone.contrast = v.parse().unwrap_or_default(),
                     "rtl" => st.rtl = v.parse().ok(),
                     "mouse_left_button_next" => {
@@ -4205,6 +4217,7 @@ impl State {
         if let Some(v) = self.show_file_info {
             out.push_str(&format!("show_file_info\t{v}\n"));
         }
+        out.push_str(&format!("reduce_moire\t{}\n", self.reduce_moire));
         out.push_str(&format!("prefetch_pages\t{}\n", self.prefetch_pages()));
         out.push_str(&format!(
             "resampling\t{}\nauto_brightness\t{}\nauto_contrast\t{}\n",
@@ -4374,10 +4387,12 @@ mod zoom_tests {
         let defaults = State::from_text("fit\twidth\n");
         assert_eq!(defaults.resampling, Resampling::Linear);
         assert_eq!(defaults.auto_tone, AutoTone::default());
+        assert!(!defaults.reduce_moire);
         let settings =
-            State::from_text("resampling\tlanczos3\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
+            State::from_text("resampling\tlanczos3\nreduce_moire\ttrue\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
         let reloaded = State::from_text(&settings.to_text());
         assert_eq!(reloaded.resampling, Resampling::Lanczos3);
+        assert!(reloaded.reduce_moire);
         assert!(reloaded.auto_tone.brightness && reloaded.auto_tone.contrast);
         assert_eq!(
             State::from_text("resampling\tunknown\n").resampling,
@@ -5746,6 +5761,7 @@ impl App {
         PageEffects {
             trim_margins: self.trim_margins,
             tone: self.state.auto_tone,
+            reduce_moire: self.state.reduce_moire,
         }
     }
 
@@ -8677,6 +8693,7 @@ impl eframe::App for App {
                             ui.checkbox(&mut self.trim_margins, tr(lang, "自動裁白邊"));
                             ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
                             ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
+                            ui.checkbox(&mut self.state.reduce_moire, tr(lang, "抑制漫畫摩爾紋"));
                             ui.separator();
                             ui.menu_button(tr(lang, "縮圖模式"), |ui| {
                                 for (mode, label) in [
