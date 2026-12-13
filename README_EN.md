@@ -90,7 +90,7 @@ When a file is opened, the right side switches to the reading or video playback 
 | `PageDown` / `PageUp` | Move forward / backward by 10 pages; stops at the first or last page |
 | `Home` / `End` | First page / last page |
 | `Ctrl + G` (Windows), `⌘G` (macOS), or click the page counter | Enter a page number in the current book. Press `Enter` to jump or `Esc` to cancel. A number above the page count shows a notice and opens the last page on confirmation |
-| Click the left / right mouse button (paged reading) | Previous page / next page by default. Swap under **View → Mouse page buttons**. |
+| Click the left / right mouse button (paged reading) | Previous page / next page by default. Swap under **Settings → Mouse page buttons**. |
 | Left-click an image (continuous vertical scroll) | Click within the upper half of the reading area for the previous page, or the lower half for the next page. Right-click has no page-turn action. |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
 | `Space` (thumbnail browsing) | Preview images, image folders, ZIP/CBZ, RAR/CBR, 7z/CB7 or PDF. Use ← / → to browse pages. Press Space or Esc to return to the same selection and scroll position. Previewing leaves reading progress and completion actions untouched. |
@@ -126,12 +126,20 @@ Video volume is retained when switching between videos and is remembered after r
 
 **Note: Videos cannot be played directly from inside archives.**
 
+### View and Settings
+
+- **View → Reading mode & layout** groups paged and continuous reading, cover display and spread direction. Press `S` to toggle spreads directly.
+- **View → Page zoom** groups fit modes and fixed percentages. Continuous mode fits the width and disables paged-only controls.
+- **View → Image adjustments** lets you toggle trimming, brightness, contrast and moiré reduction without reopening the menu. The parent menu shows the number enabled.
+- **Settings** contains mouse page buttons, completion actions, resampling, preloading, thumbnail workers and language.
+- **Settings → After finishing a work** offers Do nothing, Mark as read and Move to Trash. Enabling Move to Trash requires confirmation. Cancel or press Esc to keep the previous setting. After every page has been viewed and the reader successfully advances from the last page to another work, this option moves the entire eligible work, including accompanying files, to the Trash.
+
 ### Other Reading Behavior
 
-- **View → Resampling** offers Bilinear (default), Bicubic, and Lanczos3. Bicubic and Lanczos3 pre-scale static pages in the background at the current display size. Both filters use SIMD acceleration when available and fall back to the original implementation otherwise. Animations and targets over the texture size limit use bilinear filtering.
-- **View → Reduce manga moiré** softens detected dense halftones on static grayscale artwork. Fine details may become lighter. The option is off by default, works with every scaling mode and is remembered. Preloaded and directly opened pages use the same steps. Margin trimming, brightness and contrast correction, and halftone processing run before scaling to the rotated layout. Source files stay unchanged.
+- **Settings → Resampling** offers Bilinear (default), Bicubic, and Lanczos3. Bicubic and Lanczos3 pre-scale static pages in the background at the current display size. Both filters use SIMD acceleration when available and fall back to the original implementation otherwise. Animations and targets over the texture size limit use bilinear filtering.
+- **View → Image adjustments → Reduce manga moiré** softens detected dense halftones on static grayscale artwork. Fine details may become lighter. The option is off by default, works with every scaling mode and is remembered. Preloaded and directly opened pages use the same steps. Margin trimming, brightness and contrast correction, and halftone processing run before scaling to the rotated layout. Source files stay unchanged.
 - In paged mode, the reader waits for the entire first page or spread to be ready. When jumping to a nonadjacent page, the previous view stays visible until the destination is ready. If a fast turn to an adjacent page outruns preloading, the reader keeps bilinear quality for that visit to avoid a second change in halftone patterns.
-- **View → Pages to preload** defaults to 5 pages ahead. Choose 1, 2, 3, 5, 8, or 10. The reader remembers this setting, completes the last spread and tries to keep the previous spread ready for backtracking. Continuous mode also preloads beyond the viewport. Memory limits may shorten the window.
+- **Settings → Pages to preload** defaults to 5 pages ahead. Choose 1, 2, 3, 5, 8, or 10. The reader remembers this setting, completes the last spread and tries to keep the previous spread ready for backtracking. Continuous mode also preloads beyond the viewport. Memory limits may shorten the window.
 - **View → Show file info** is on by default and remembers your choice. In fullscreen reading, the page number fades after about a second. Turning off file info hides the page number too. Pinning details shows the filename, dimensions and zoom for each page when available. Leaving fullscreen clears the pin.
 - The pointer hides after two seconds of inactivity in fullscreen reading. Move the mouse to show it again.
 
@@ -139,8 +147,8 @@ Video volume is retained when switching between videos and is remembered after r
 - When a page or spread overflows the reading area in paged mode, drag with the left mouse button to pan. Both mouse buttons stop turning pages while the image overflows. Arrow keys still turn pages. Middle-click to toggle the magnifier, which changes sides near the edges.
 - When turning pages quickly in double-page mode, the reader remembers turns while it checks the pairing and prioritizes loading the spread you stop on. Jumping to a page or switching books cancels pending turns.
 - The reader checks page orientation in the background and saves a local index for recent books to speed up jumps and resume reading. Changes in file metadata or page order invalidate the index. Clearing reading history removes it.
-- **View → Trim white margins** is off by default. It removes near-white borders from static pages while retaining a small margin. Animations and source files remain unchanged.
-- Choose defaults while browsing thumbnails. Changes made during reading are saved per book path, including paged or continuous mode, spreads, page order, cover, zoom and trimming. Images in one folder share settings. **View → Reset reading settings for this book** restores defaults and clears manual grouping. Clearing reading history also removes per-book settings.
+- **View → Image adjustments → Trim white margins** is off by default. It removes near-white borders from static pages while retaining a small margin. Animations and source files remain unchanged.
+- Choose defaults while browsing thumbnails. Changes made during reading are saved per book path, including paged or continuous mode, spreads, page order, cover, zoom and trimming. Images in one folder share settings. **View → Reading mode & layout → Reset reading settings for this book** restores defaults and clears manual grouping. Clearing reading history also removes per-book settings.
 - When the reader moves a completed book to the Recycle Bin or Trash, it removes its settings, grouping adjustments, orientation index and progress only after the OS confirms success. A failed move or a read mark preserves the settings and manual grouping.
 - Reading progress, the last browsed folder, double-page mode, cover display, spread order, mouse page buttons, zoom, and sorting preferences are saved.
 
@@ -148,7 +156,7 @@ Video volume is retained when switching between videos and is remembered after r
 
 ### Continuous Vertical Scroll
 
-Open an image, comic archive, or PDF and choose **View → Reading Mode → Continuous Vertical Scroll**. Pages are stacked vertically and fit to the width of the reading area. Scroll with the mouse wheel or by dragging the image. Choose **Paged** to return to single-page or double-page viewing and use fixed zoom.
+Open an image, comic archive, or PDF and choose **View → Reading mode & layout → Continuous Vertical Scroll**. Pages are stacked vertically and fit to the width of the reading area. Scroll with the mouse wheel or by dragging the image. Choose **Paged** to return to single-page or double-page viewing and use fixed zoom.
 
 - The **Pages** sidebar defaults to **Thumbnails**. When only part of the current page fits, a blue outline tracks the visible area as you scroll. Click a spot in the thumbnail to view that part of the page. Click the page number below it or an entry in **List** to jump to the top of the page. If the sidebar is hidden, choose **View → Show Sidebar**.
 - **View → Go to Page…** aligns the selected page with the top of the reading area and updates the sidebar. It also works in paged mode, where double-page view opens the spread containing the selected page.
