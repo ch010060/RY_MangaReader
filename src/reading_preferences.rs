@@ -29,7 +29,7 @@ pub(super) struct BookPreferences {
 pub(super) struct ImageSettings {
     pub(super) resampling: Resampling,
     pub(super) auto_tone: AutoTone,
-    pub(super) reduce_moire: bool,
+    pub(super) reduce_moire: crate::halftone::Mode,
 }
 
 // Folder pages can move when the user sorts them. Archives and PDFs have
@@ -154,7 +154,7 @@ impl BookPreferences {
         let image = if let Some(filter) = fields.next() {
             Some(ImageSettings {
                 resampling: Resampling::parse(filter),
-                reduce_moire: fields.next()?.parse().ok()?,
+                reduce_moire: crate::halftone::Mode::parse(fields.next()?)?,
                 auto_tone: AutoTone {
                     brightness: fields.next()?.parse().ok()?,
                     contrast: fields.next()?.parse().ok()?,
@@ -194,7 +194,7 @@ impl BookPreferences {
                 line,
                 "\t{}\t{}\t{}\t{}\t{}",
                 image.resampling.as_str(),
-                image.reduce_moire,
+                image.reduce_moire.setting(),
                 image.auto_tone.brightness,
                 image.auto_tone.contrast,
                 image.auto_tone.gamma.label()
@@ -364,7 +364,7 @@ mod tests {
         state.image.auto_tone.gamma = Gamma::Darker;
         let adjusted = ImageSettings {
             resampling: Resampling::Lanczos3,
-            reduce_moire: true,
+            reduce_moire: crate::halftone::Mode::Adaptive,
             auto_tone: AutoTone {
                 brightness: true,
                 contrast: true,

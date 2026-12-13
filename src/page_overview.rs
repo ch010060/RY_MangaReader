@@ -618,7 +618,7 @@ mod tests {
                 crate::PageEffects {
                     trim_margins: false,
                     tone: Default::default(),
-                    reduce_moire: false,
+                    reduce_moire: crate::halftone::Mode::Off,
                 },
             );
             let deadline = Instant::now() + Duration::from_secs(5);

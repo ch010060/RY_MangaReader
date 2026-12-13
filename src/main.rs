@@ -336,6 +336,7 @@ fn safe_decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
 }
 
 struct DecodedPage {
+    adaptive: Option<halftone::Adaptive>,
     frames: Vec<(egui::ColorImage, Duration)>,
     file_info: FileInfo,
     preview_only: bool,
@@ -357,6 +358,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
     };
     if let Some(frames) = animation {
         return Ok(DecodedPage {
+            adaptive: None,
             frames,
             file_info: FileInfo {
                 image_format: Some(format),
@@ -376,6 +378,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
     } = decode_dynamic(bytes)?;
     let (frame, original_size) = texture_color_image(img);
     Ok(DecodedPage {
+        adaptive: None,
         frames: vec![(frame, Duration::ZERO)],
         file_info: FileInfo {
             image_format: Some(format),
@@ -517,6 +520,7 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<Vec<(egui::ColorImage, Duration)>>
 struct PageImage {
     frames: Vec<(egui::TextureHandle, Duration)>,
     resample_source: Option<Arc<egui::ColorImage>>,
+    screen: Option<Arc<halftone::Mask>>,
     file_info: FileInfo,
     preview_only: bool,
     original_size: Option<egui::Vec2>,
@@ -659,7 +663,7 @@ struct PageJob {
 struct PageEffects {
     trim_margins: bool,
     tone: AutoTone,
-    reduce_moire: bool,
+    reduce_moire: halftone::Mode,
 }
 
 impl PageEffects {
@@ -671,10 +675,11 @@ impl PageEffects {
             return false;
         }
         self.tone.apply(&mut page.frames);
-        if self.reduce_moire {
-            if let [(image, _)] = page.frames.as_mut_slice() {
-                return halftone::reduce_moire(image, wanted);
-            }
+        if let [(image, _)] = page.frames.as_mut_slice() {
+            let Ok(adaptive) = halftone::apply(image, self.reduce_moire, wanted) else {
+                return false;
+            };
+            page.adaptive = adaptive;
         }
         wanted()
     }
@@ -784,6 +789,7 @@ fn load_wanted_page(
             }))
             .unwrap_or_else(|_| Err("PDF 頁面損毀，繪製時發生錯誤".to_string()))
             .map(|image| DecodedPage {
+                adaptive: None,
                 frames: vec![(image, Duration::ZERO)],
                 file_info: FileInfo::default(),
                 preview_only: false,
@@ -3431,6 +3437,16 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "Gamma（1.00 為原始值）") => "Gamma（1.00 为原始值）",
         (Language::English, "Gamma（1.00 為原始值）") => "Gamma (1.00 = neutral)",
         (Language::Japanese, "Gamma（1.00 為原始值）") => "ガンマ（1.00 で補正なし）",
+        (Language::TraditionalChinese, "停用去網") => "關閉",
+        (Language::SimplifiedChinese, "停用去網") => "关闭",
+        (Language::English, "停用去網") => "Off",
+        (Language::Japanese, "停用去網") => "オフ",
+        (Language::SimplifiedChinese, "固定強度") => "固定强度",
+        (Language::English, "固定強度") => "Fixed strength",
+        (Language::Japanese, "固定強度") => "固定強度",
+        (Language::SimplifiedChinese, "自適應") => "自适应",
+        (Language::English, "自適應") => "Adaptive",
+        (Language::Japanese, "自適應") => "自動調整",
         (Language::SimplifiedChinese, "抑制漫畫摩爾紋") => "抑制漫画摩尔纹",
         (Language::English, "抑制漫畫摩爾紋") => "Reduce manga moiré",
         (Language::Japanese, "抑制漫畫摩爾紋") => "漫画のモアレを軽減",
@@ -4218,7 +4234,9 @@ impl State {
                     "auto_brightness" => {
                         st.image.auto_tone.brightness = v.parse().unwrap_or_default()
                     }
-                    "reduce_moire" => st.image.reduce_moire = v == "true",
+                    "reduce_moire" => {
+                        st.image.reduce_moire = halftone::Mode::parse(v).unwrap_or_default()
+                    }
                     "gamma" => st.image.auto_tone.gamma = Gamma::parse(v),
                     "auto_contrast" => st.image.auto_tone.contrast = v.parse().unwrap_or_default(),
                     "rtl" => st.rtl = v.parse().ok(),
@@ -4312,7 +4330,10 @@ impl State {
         if let Some(v) = self.show_file_info {
             out.push_str(&format!("show_file_info\t{v}\n"));
         }
-        out.push_str(&format!("reduce_moire\t{}\n", self.image.reduce_moire));
+        out.push_str(&format!(
+            "reduce_moire\t{}\n",
+            self.image.reduce_moire.setting()
+        ));
         out.push_str(&format!("prefetch_pages\t{}\n", self.prefetch_pages()));
         out.push_str(&format!(
             "resampling\t{}\nauto_brightness\t{}\nauto_contrast\t{}\ngamma\t{}\n",
@@ -4491,12 +4512,21 @@ mod zoom_tests {
         let defaults = State::from_text("fit\twidth\n");
         assert_eq!(defaults.image.resampling, Resampling::Linear);
         assert_eq!(defaults.image.auto_tone, AutoTone::default());
-        assert!(!defaults.image.reduce_moire);
+        assert_eq!(defaults.image.reduce_moire, halftone::Mode::Off);
         let settings =
             State::from_text("resampling\tlanczos3\nreduce_moire\ttrue\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
         let reloaded = State::from_text(&settings.to_text());
         assert_eq!(reloaded.image.resampling, Resampling::Lanczos3);
-        assert!(reloaded.image.reduce_moire);
+        assert_eq!(reloaded.image.reduce_moire, halftone::Mode::Fixed);
+        for mode in [
+            halftone::Mode::Off,
+            halftone::Mode::Fixed,
+            halftone::Mode::Adaptive,
+        ] {
+            let mut state = State::default();
+            state.image.reduce_moire = mode;
+            assert_eq!(State::from_text(&state.to_text()).image.reduce_moire, mode);
+        }
         assert!(reloaded.image.auto_tone.brightness && reloaded.image.auto_tone.contrast);
         assert_eq!(
             State::from_text("resampling\tunknown\n").image.resampling,
@@ -6042,6 +6072,10 @@ impl App {
                             (tex, delay)
                         })
                         .collect();
+                    let screen = page.adaptive.map(|adaptive| {
+                        resample_source = Some(adaptive.source);
+                        adaptive.mask
+                    });
                     let duration = frames.iter().map(|(_, delay)| *delay).sum();
                     let bytes: usize = frames
                         .iter()
@@ -6050,10 +6084,12 @@ impl App {
                             sz[0] * sz[1] * 4
                         })
                         .sum::<usize>()
-                        * if keep_source { 2 } else { 1 };
+                        * if resample_source.is_some() { 2 } else { 1 }
+                        + screen.as_ref().map_or(0, |m| m.bytes());
                     Slot::Ready(PageImage {
                         frames,
                         resample_source,
+                        screen,
                         file_info: page.file_info,
                         preview_only: page.preview_only,
                         original_size: page.original_size,
@@ -6187,7 +6223,7 @@ impl App {
             let size = self
                 .rotation
                 .size(self.fit.page_size(texture.size_vec2(), image.original_size));
-            sources.push((texture.id(), &image.resample_source, (size, image.trim)));
+            sources.push((texture.id(), image, (size, image.trim)));
         }
         if self.rtl {
             sources.reverse();
@@ -6203,7 +6239,8 @@ impl App {
             .filter_map(|((id, source, _), page)| {
                 ResizeRequest::cropped(
                     id,
-                    source.as_ref()?,
+                    source.resample_source.as_ref()?,
+                    source.screen.as_ref(),
                     self.rotation
                         .size(egui::vec2(page.size.x, page.texture_size.y))
                         * scale
@@ -9565,6 +9602,8 @@ impl eframe::App for App {
             self.state.save();
         }
         let resampling = self.image.resampling;
+        let use_resampler =
+            resampling != Resampling::Linear || self.image.reduce_moire == halftone::Mode::Adaptive;
         let effects_changed = self.page_effects() != effects_before;
         if resampling != resampling_before || effects_changed {
             // Keep the previous textures until the replacement is ready, including
@@ -9586,10 +9625,7 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
-        if browsing
-            || (resampling == Resampling::Linear && !pending)
-            || (!continuous && frames.is_empty())
-        {
+        if browsing || (!use_resampler && !pending) || (!continuous && frames.is_empty()) {
             self.resampler.clear();
         }
         let fullscreen_reader = self.fullscreen && can_jump_to_page;
@@ -9721,7 +9757,7 @@ impl eframe::App for App {
                     let current_scale = self.fit.scale(panel.size(), content);
                     self.fit = self.fit.step_fixed(current_scale, wheel_zoom > 0.0);
                 }
-                if !pending && resampling != Resampling::Linear && !vis.is_empty() {
+                if !pending && use_resampler && !vis.is_empty() {
                     let dpi = ctx.pixels_per_point();
                     let requests = self.resize_group(&vis, panel.size(), dpi);
                     let neighbors =

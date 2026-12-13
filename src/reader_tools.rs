@@ -180,6 +180,7 @@ mod tests {
             }
         }
         DecodedPage {
+            adaptive: None,
             frames: vec![(image, std::time::Duration::ZERO)],
             file_info: Default::default(),
             preview_only: false,
