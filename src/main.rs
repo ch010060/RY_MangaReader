@@ -44,8 +44,12 @@ mod recent_pages;
 mod seven_backend;
 mod stream_archive;
 mod theme;
+#[cfg(all(windows, feature = "wheel-trace"))]
+mod wheel_trace;
 #[cfg(windows)]
 mod windows_fullscreen;
+#[cfg(windows)]
+mod windows_wheel;
 mod work_completion;
 mod work_gate;
 mod zip_reader;
@@ -8099,6 +8103,7 @@ impl eframe::App for App {
     #[cfg(windows)]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         windows_fullscreen::fit_to_monitor(input, ctx.zoom_factor());
+        self.continuous.wheel.input(ctx, input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -8116,6 +8121,8 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.continuous.wheel.attach(_frame);
         self.poll_loading(ctx);
         self.poll_thumbs(ctx);
         self.poll_pages(ctx);
