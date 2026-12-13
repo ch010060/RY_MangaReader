@@ -4341,6 +4341,19 @@ impl Fit {
     }
 }
 
+fn view_menu(ui: &mut egui::Ui, lang: Language, contents: impl FnOnce(&mut egui::Ui)) {
+    // Let the menu grow past egui's default popup height on large displays,
+    // but keep the bottom controls reachable in short or high-DPI windows.
+    let height = (ui.ctx().screen_rect().bottom()
+        - ui.max_rect().bottom()
+        - ui.spacing().menu_margin.sum().y)
+        .max(ui.spacing().interact_size.y);
+    ui.menu_button(tr(lang, "檢視"), |ui| {
+        ui.set_max_height(height);
+        egui::ScrollArea::vertical().show(ui, contents);
+    });
+}
+
 fn reader_zoom_wheel(input: &egui::InputState, panel: egui::Rect, page_jump_open: bool) -> f32 {
     if page_jump_open
         || !input
@@ -8497,7 +8510,7 @@ impl eframe::App for App {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
-                        ui.menu_button(tr(lang, "檢視"), |ui| {
+                        view_menu(ui, lang, |ui| {
                             ui.set_min_width(190.0);
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             if ui
