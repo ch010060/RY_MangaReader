@@ -315,26 +315,29 @@ struct ResizeKey {
 pub(crate) struct ResizeRequest {
     key: ResizeKey,
     image: Arc<egui::ColorImage>,
+    screen: Option<Arc<crate::halftone::Mask>>,
 }
 
 impl ResizeRequest {
     pub(crate) fn new(
         source: egui::TextureId,
         image: &Arc<egui::ColorImage>,
+        screen: Option<&Arc<crate::halftone::Mask>>,
         target: egui::Vec2,
         filter: Resampling,
     ) -> Option<Self> {
-        Self::cropped(source, image, target, filter, FULL)
+        Self::cropped(source, image, screen, target, filter, FULL)
     }
 
     pub(crate) fn cropped(
         source: egui::TextureId,
         image: &Arc<egui::ColorImage>,
+        screen: Option<&Arc<crate::halftone::Mask>>,
         target: egui::Vec2,
         filter: Resampling,
         uv: egui::Rect,
     ) -> Option<Self> {
-        if filter == Resampling::Linear
+        if (filter == Resampling::Linear && screen.is_none())
             || !target.is_finite()
             || target.min_elem() <= 0.0
             || target.max_elem() > crate::MAX_TEXTURE_SIDE as f32
@@ -346,7 +349,13 @@ impl ResizeRequest {
             target.y.round().max(1.0) as u32,
         ];
         let crop = SourceRect::new(image.size, uv);
+        // At 1:1 (or when magnifying with the GPU) the original texture
+        // already has the native-scale adaptive treatment.
+        if filter == Resampling::Linear && size[0] >= crop.w && size[1] >= crop.h {
+            return None;
+        }
         (crop.w > 0 && crop.h > 0 && size != [crop.w, crop.h]).then(|| Self {
+            screen: screen.cloned(),
             key: ResizeKey {
                 source,
                 crop,
@@ -383,8 +392,21 @@ impl Resampler {
         let (ready, results) = mpsc::channel();
         std::thread::spawn(move || {
             let mut resizer = fir::Resizer::new();
-            while let Ok(ResizeRequest { key, image }) = work.recv() {
-                let resized = resize(&mut resizer, &image, key.size, key.filter, key.crop);
+            while let Ok(ResizeRequest { key, image, screen }) = work.recv() {
+                // The texture ID identifies a single source/mask. The cropped
+                // dimensions and physical target size already key the scale.
+                let filtered = screen.as_ref().map(|mask| {
+                    let scale = (key.size[0] as f32 / key.crop.w as f32)
+                        .min(key.size[1] as f32 / key.crop.h as f32);
+                    mask.render(&image, scale)
+                });
+                let resized = resize(
+                    &mut resizer,
+                    filtered.as_ref().unwrap_or(&image),
+                    key.size,
+                    key.filter,
+                    key.crop,
+                );
                 // Avoid retaining a worst-case scratch buffer after one large page.
                 if resizer.size_of_internal_buffers() > 32 << 20 {
                     resizer.reset_internal_buffers();
@@ -572,7 +594,7 @@ fn simd_resize(
     let kernel = match filter {
         Resampling::Bicubic => fir::FilterType::CatmullRom,
         Resampling::Lanczos3 => fir::FilterType::Lanczos3,
-        Resampling::Linear => return None,
+        Resampling::Linear => fir::FilterType::Bilinear,
     };
     // egui's RGBA bytes already contain premultiplied alpha. Borrow both
     // buffers directly and convolve all four channels exactly once.
@@ -594,7 +616,11 @@ fn simd_resize(
     )
     .ok()?;
     let options = fir::ResizeOptions::new()
-        .resize_alg(fir::ResizeAlg::Convolution(kernel))
+        .resize_alg(if filter == Resampling::Linear {
+            fir::ResizeAlg::Interpolation(kernel)
+        } else {
+            fir::ResizeAlg::Convolution(kernel)
+        })
         .use_alpha(false);
     resizer.resize(&input, &mut dst, &options).ok()?;
     Some(output)
@@ -671,6 +697,7 @@ mod tests {
             ResizeRequest::cropped(
                 egui::TextureId::Managed(1),
                 &image,
+                None,
                 egui::vec2(12., 20.),
                 Resampling::Lanczos3,
                 egui::Rect::from_x_y_ranges(x, 0.0..=1.0),
@@ -686,6 +713,7 @@ mod tests {
         ResizeRequest::new(
             egui::TextureId::Managed(n + 1000),
             &image,
+            None,
             egui::vec2(8.0, 12.0),
             Resampling::Lanczos3,
         )
@@ -854,6 +882,48 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_jobs_follow_physical_size_and_seam_crop() {
+        let mut image = egui::ColorImage::new([64, 64], egui::Color32::WHITE);
+        for y in 0..64 {
+            for x in 0..64 {
+                if (x + y) % 2 == 0 {
+                    image[(x, y)] = egui::Color32::BLACK;
+                }
+            }
+        }
+        let adaptive =
+            crate::halftone::apply(&mut image, crate::halftone::Mode::Adaptive, &|| true)
+                .unwrap()
+                .unwrap();
+        let make = |width, filter| {
+            ResizeRequest::cropped(
+                egui::TextureId::Managed(1),
+                &adaptive.source,
+                Some(&adaptive.mask),
+                egui::vec2(width, width * 2.0),
+                filter,
+                egui::Rect::from_x_y_ranges(0.0..=0.5, 0.0..=1.0),
+            )
+        };
+        for filter in [
+            Resampling::Linear,
+            Resampling::Bicubic,
+            Resampling::Lanczos3,
+        ] {
+            let a = make(16., filter).unwrap();
+            let b = make(24., filter).unwrap();
+            assert!(a.key != b.key);
+            assert_eq!(a.key.crop.w, 32);
+            assert!(Arc::ptr_eq(
+                a.screen.as_ref().unwrap(),
+                b.screen.as_ref().unwrap()
+            ));
+            assert!(make(32., filter).is_none());
+        }
+        assert!(make(40., Resampling::Linear).is_none());
+    }
+
+    #[test]
     fn bypasses_linear_native_and_oversized_targets() {
         let job = request(1);
         for (size, filter) in [
@@ -864,6 +934,7 @@ mod tests {
             assert!(ResizeRequest::new(
                 job.key.source,
                 &job.image,
+                None,
                 egui::vec2(size, size * 1.5),
                 filter
             )

@@ -535,7 +535,9 @@ impl App {
                 Some((page, texture.clone(), image.original_size))
             })
             .collect();
-        if resampling != super::Resampling::Linear {
+        if resampling != super::Resampling::Linear
+            || self.image.reduce_moire == super::halftone::Mode::Adaptive
+        {
             let dpi = ctx.pixels_per_point();
             let request = |page: usize| {
                 let Slot::Ready(image) = self.cache.get(&page)? else {
@@ -551,6 +553,7 @@ impl App {
                 super::ResizeRequest::new(
                     texture.id(),
                     source,
+                    image.screen.as_ref(),
                     self.rotation.size(size) * scale * dpi,
                     resampling,
                 )

@@ -218,7 +218,7 @@ impl App {
                 self.trim_margins,
                 self.image.auto_tone.brightness,
                 self.image.auto_tone.contrast,
-                self.image.reduce_moire,
+                self.image.reduce_moire != crate::halftone::Mode::Off,
                 self.image.auto_tone.gamma != Gamma::Neutral,
             ]
             .into_iter()
@@ -233,7 +233,26 @@ impl App {
                 ui.checkbox(&mut self.trim_margins, tr(lang, "自動裁白邊"));
                 ui.checkbox(&mut self.image.auto_tone.brightness, tr(lang, "自動亮度"));
                 ui.checkbox(&mut self.image.auto_tone.contrast, tr(lang, "自動對比"));
-                ui.checkbox(&mut self.image.reduce_moire, tr(lang, "抑制漫畫摩爾紋"));
+                use crate::halftone::Mode;
+                submenu(
+                    ui,
+                    tr(lang, "抑制漫畫摩爾紋"),
+                    tr(lang, self.image.reduce_moire.label()),
+                    |ui| {
+                        for mode in [Mode::Off, Mode::Fixed, Mode::Adaptive] {
+                            if ui
+                                .radio_value(
+                                    &mut self.image.reduce_moire,
+                                    mode,
+                                    tr(lang, mode.label()),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
                 ui.separator();
                 ui.label(tr(lang, "Gamma（1.00 為原始值）"));
                 ui.horizontal(|ui| {
