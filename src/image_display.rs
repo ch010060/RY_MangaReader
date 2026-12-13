@@ -424,6 +424,10 @@ impl Resampler {
         }
     }
 
+    pub(crate) fn cached(&self, group: &[ResizeRequest]) -> bool {
+        group.iter().all(|job| self.textures.contains_key(&job.key))
+    }
+
     fn schedule(
         &mut self,
         ctx: &egui::Context,
@@ -686,6 +690,29 @@ mod tests {
             Resampling::Lanczos3,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cached_spread_requires_all_textures_at_the_current_size_and_filter() {
+        let ctx = egui::Context::default();
+        let mut r = Resampler::new(ctx.clone());
+        let mut pair = [request(1), request(2)];
+        for i in 0..2 {
+            assert!(!r.cached(&pair));
+            let texture = ctx.load_texture(
+                "recent",
+                egui::ColorImage::new([8, 12], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            r.textures.insert(pair[i].key, texture);
+        }
+        assert!(r.cached(&pair));
+        pair[1].key.size[0] += 1;
+        assert!(!r.cached(&pair));
+        pair[1] = request(2);
+        pair[0].key.filter = Resampling::Bicubic;
+        assert!(!r.cached(&pair));
+        assert!(!r.busy);
     }
 
     #[test]

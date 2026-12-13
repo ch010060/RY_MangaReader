@@ -40,6 +40,7 @@ mod reader_layout;
 mod reader_menu;
 mod reader_tools;
 mod reading_preferences;
+mod recent_pages;
 mod seven_backend;
 mod stream_archive;
 mod theme;
@@ -4818,6 +4819,7 @@ struct App {
     reader_hud: file_info::ReaderHud,
     continuous: continuous_reader::ContinuousReader,
     cache: HashMap<usize, Slot>,
+    recent_pages: recent_pages::RecentPages,
     resampler: Resampler,
     rotation: Rotation,
     spread: bool,
@@ -4911,6 +4913,7 @@ impl App {
         }
         self.spread_layout.cancel_turns();
         self.continuous_reading = continuous;
+        self.recent_pages = Default::default();
         self.resampler.clear();
         self.last_view.clear();
         if continuous {
@@ -5066,6 +5069,7 @@ impl App {
             reader_hud: Default::default(),
             continuous: continuous_reader::ContinuousReader::new(ctx.clone()),
             cache: HashMap::new(),
+            recent_pages: Default::default(),
             spread,
             rtl,
             cover_alone,
@@ -5948,6 +5952,7 @@ impl App {
     }
 
     fn reset_decodes(&mut self) {
+        self.recent_pages = Default::default();
         self.cache.clear();
         self.page_gen.fetch_add(1, SeqCst); // 讓背景還在解的舊頁面作廢
         self.page_scrub.reset();
@@ -6215,6 +6220,17 @@ impl App {
                 if pages[0] > last || *pages.last().unwrap() < first {
                     neighbors.push(self.resize_group(&pages, viewport, pixels_per_point));
                 }
+            }
+        }
+        // Reuse completed textures only, after admitting normal preload jobs.
+        // Never schedule a resize just to keep an old view warm.
+        for pages in self.recent_pages.groups() {
+            if pages.iter().any(|p| window.contains(p)) || group(pages[0]) != pages {
+                continue;
+            }
+            let requests = self.resize_group(pages, viewport, pixels_per_point);
+            if !requests.is_empty() && self.resampler.cached(&requests) {
+                neighbors.push(requests);
             }
         }
         neighbors
@@ -8493,8 +8509,29 @@ impl eframe::App for App {
                 } else {
                     window.clone()
                 };
-                self.cache.retain(|k, _| keep.contains(k));
-                if !waiting && self.cache_bytes() < MAX_CACHE_BYTES / 5 * 3 {
+                // Recent views borrow unused capacity without consuming the
+                // active window's 60% preload threshold or adding decode jobs.
+                let active_bytes = self
+                    .cache
+                    .iter()
+                    .filter_map(|(k, slot)| match slot {
+                        Slot::Ready(img) if keep.contains(k) => Some(img.bytes),
+                        _ => None,
+                    })
+                    .sum::<usize>();
+                let spare = MAX_CACHE_BYTES
+                    .saturating_sub(active_bytes)
+                    .min(reader_budget::recent_page_bytes());
+                self.recent_pages
+                    .trim(&vis, spare, |page| match self.cache.get(&page) {
+                        Some(Slot::Ready(image)) => {
+                            Some(if keep.contains(&page) { 0 } else { image.bytes })
+                        }
+                        _ => None,
+                    });
+                self.cache
+                    .retain(|k, _| keep.contains(k) || self.recent_pages.contains(*k));
+                if !waiting && active_bytes < MAX_CACHE_BYTES / 5 * 3 {
                     let len = self.book_len();
                     // Keep only a small number in flight, even for a long window.
                     let large = vis.iter().any(|i| {
@@ -9874,6 +9911,16 @@ impl eframe::App for App {
         if (!continuous && pending) || ctx.input(|i| i.viewport().minimized == Some(true)) {
             // The previous view may be drawn while the new pages are still loading.
             presented.clear();
+        }
+        if !continuous
+            && !vis.is_empty()
+            && vis.iter().all(|page| {
+                presented.contains(page)
+                    && matches!(self.cache.get(page), Some(Slot::Ready(img))
+                    if img.frames.len() == 1 && !img.preview_only)
+            })
+        {
+            self.recent_pages.record(&vis);
         }
         if self.reading_round.is_tracking() {
             let read_pages: Vec<_> = presented.iter().copied().filter(|page| {
