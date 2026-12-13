@@ -118,6 +118,8 @@ pub(crate) struct ContinuousReader {
     next_top: (usize, f32),
     seek: Option<(usize, f32)>,
     offset: f32,
+    #[cfg(windows)]
+    pub(super) wheel: crate::windows_wheel::Wheel,
     motion: ScrollMotion,
     last_presented: Vec<usize>,
     pinned: bool,
@@ -136,6 +138,8 @@ impl ContinuousReader {
             next_top: (0, 0.0),
             seek: None,
             offset: 0.0,
+            #[cfg(windows)]
+            wheel: Default::default(),
             motion: ScrollMotion::default(),
             last_presented: Vec::new(),
             pinned: false,
@@ -159,6 +163,8 @@ impl ContinuousReader {
     }
 
     pub(super) fn clear_recent(&mut self) {
+        #[cfg(windows)]
+        self.wheel.cancel();
         self.last_presented.clear();
         self.motion = ScrollMotion::default();
     }
@@ -175,6 +181,8 @@ impl ContinuousReader {
     }
 
     pub(crate) fn seek_position(&mut self, top: (usize, f32)) {
+        #[cfg(windows)]
+        self.wheel.cancel();
         self.seek = Some(top);
         self.pinned = true;
         self.pinned_center = None;
@@ -324,11 +332,20 @@ impl App {
             .continuous
             .aligned_offset(target, viewport_height, self.page)
             .map(|offset| offset.min(max_offset));
+        #[cfg(windows)]
+        let wheel_offset = self.continuous.wheel.advance(
+            ui,
+            forced_offset.unwrap_or(self.continuous.offset),
+            max_offset,
+            &mut self.prefetch_back,
+        );
+        #[cfg(not(windows))]
+        let wheel_offset: Option<f32> = None;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("continuous-reading-pages")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
-        if let Some(offset) = forced_offset {
+        if let Some(offset) = wheel_offset.or(forced_offset) {
             area = area.vertical_scroll_offset(offset);
         }
         let before_page = self.page;
@@ -337,13 +354,13 @@ impl App {
             self.continuous.motion.update(
                 &mut self.prefetch_back,
                 viewport.min.y - self.continuous.offset,
-                forced_offset.is_some(),
+                forced_offset.is_some() || wheel_offset.is_some(),
             );
             self.page = self.continuous.track(
                 viewport.min.y,
                 viewport.height(),
                 max_offset,
-                forced_offset.is_some(),
+                forced_offset.is_some() && wheel_offset.is_none(),
                 self.page,
             );
             let visible = self
@@ -357,6 +374,31 @@ impl App {
                 self.state.prefetch_pages(),
                 self.prefetch_back,
             );
+            // During a rapid reversal the viewport can just clear a seam and
+            // immediately cross it again. Keep the already decoded far side
+            // of that seam at lowest priority, never queue a decode for it.
+            #[cfg(windows)]
+            let window = if wheel_offset.is_some() {
+                let mut window = window;
+                let spare = if self.prefetch_back {
+                    window.load.end
+                } else {
+                    window.load.start.saturating_sub(1)
+                };
+                if !window.load.contains(&spare)
+                    && self.cacheable_page(spare)
+                    && self.cache_bytes() <= MAX_CACHE_BYTES
+                    && matches!(self.cache.get(&spare), Some(Slot::Ready(img))
+                        if img.bytes <= super::reader_budget::recent_page_bytes())
+                {
+                    window.load.start = window.load.start.min(spare);
+                    window.load.end = window.load.end.max(spare + 1);
+                    window.neighbors.push(spare);
+                }
+                window
+            } else {
+                window
+            };
             *self.page_work.lock().unwrap() = window.load.clone();
             // Only pages actually painted on the previous frame qualify. A
             // scroll can move several tiles off screen in one update.
@@ -421,8 +463,19 @@ impl App {
             let current_page_ready = window.visible.contains(&self.page)
                 && matches!(self.cache.get(&self.page), Some(Slot::Ready(_)));
             self.update_animation_clock(current_page_ready);
+            #[cfg(all(windows, feature = "wheel-trace"))]
+            let visible_count = window.visible.len();
             let nav =
                 self.paint_continuous_pages(ui, region, window, presented, show_file_info, click);
+            #[cfg(all(windows, feature = "wheel-trace"))]
+            crate::wheel_trace::frame(
+                viewport.min.y,
+                self.page,
+                self.prefetch_back,
+                visible_count,
+                presented.len(),
+                wheel_offset.is_some(),
+            );
             (
                 matches!(self.cache.get(&self.page), Some(Slot::Failed(_))),
                 nav,
@@ -558,6 +611,8 @@ impl App {
                 continue;
             };
             let texture_id = self.resampler.texture(texture.id());
+            #[cfg(all(windows, feature = "wheel-trace"))]
+            crate::wheel_trace::paint(texture_id != texture.id());
             paint_pages(
                 ui.painter(),
                 tile,

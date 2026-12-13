@@ -23,7 +23,7 @@ use windows::Win32::{
     },
 };
 
-fn window(frame: &eframe::Frame) -> Option<HWND> {
+pub(super) fn window(frame: &eframe::Frame) -> Option<HWND> {
     let RawWindowHandle::Win32(window) = frame.window_handle().ok()?.as_raw() else {
         return None;
     };

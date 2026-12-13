@@ -60,6 +60,12 @@ Remove-Item Env:RY_VIDEO_DIAGNOSTICS, Env:RY_DISABLE_D3D11VA -ErrorAction Silent
 
 `decoder=D3D11` 表示實際收到硬解畫格，`pixels=NV12` 或 `P010LE` 是從 GPU 讀回的格式。可在工作管理員對照該程序的 Video Decode 使用率。`present_ms` 是播放器送往介面的時間戳記，無法證明每一幀都已顯示在螢幕上。
 
+### 選用的 Windows 直向捲動診斷
+
+建好相依套件後，執行 `cargo build --release --locked --features wheel-trace`。將環境變數 `RY_WHEEL_TRACE` 設為尚不存在、可寫入的檔案路徑，再啟動 `target/release/RY_MangaReader.exe`。正常關閉後讀取紀錄。一般發布建置不包含此功能。
+
+每列開頭為診斷開始後的微秒數。其後的 `wheel` 列記錄 Windows 原始滾輪量和是否辨識為滑鼠。`frame` 列依序記錄直向視窗頂端邏輯座標、頁面索引、是否向上預讀、可見頁數、已繪製頁數、使用高品質貼圖的頁數和是否使用滑鼠加速路徑。計時止於建立繪圖指令，未涵蓋實體螢幕顯示。測試後請移除該環境變數。
+
 ## macOS（arm64，靜態 FFmpeg 7.1.5）
 
 需求：Xcode Command Line Tools（`xcode-select --install`）、Rust（rustup），以及：
