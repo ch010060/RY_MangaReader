@@ -46,8 +46,7 @@ impl App {
             || self.loading.is_some()
             || self.video_player.is_some()
             || self.page_jump.is_some()
-            || self.about_open
-            || self.playback_settings_open
+            || self.settings_open()
             || self.quick_preview.is_open()
         {
             self.page_overview = None;

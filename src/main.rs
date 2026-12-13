@@ -36,6 +36,7 @@ mod quick_preview;
 mod rar_backend;
 mod reader_budget;
 mod reader_layout;
+mod reader_menu;
 mod reader_tools;
 mod reading_preferences;
 mod seven_backend;
@@ -3050,6 +3051,69 @@ impl Language {
 
 fn tr(language: Language, traditional: &'static str) -> &'static str {
     match (language, traditional) {
+        (Language::SimplifiedChinese, "設定") => "设置",
+        (Language::English, "設定") => "Settings",
+        (Language::Japanese, "設定") => "設定",
+        (Language::SimplifiedChinese, "閱讀模式與排列") => "阅读模式与排列",
+        (Language::English, "閱讀模式與排列") => "Reading mode & layout",
+        (Language::Japanese, "閱讀模式與排列") => "読書モードと配置",
+        (Language::SimplifiedChinese, "頁面縮放") => "页面缩放",
+        (Language::English, "頁面縮放") => "Page zoom",
+        (Language::Japanese, "頁面縮放") => "ページの拡大縮小",
+        (Language::SimplifiedChinese, "影像調整") => "图像调整",
+        (Language::English, "影像調整") => "Image adjustments",
+        (Language::Japanese, "影像調整") => "画像調整",
+        (Language::SimplifiedChinese, "閱讀行為") => "阅读行为",
+        (Language::English, "閱讀行為") => "Reading behavior",
+        (Language::Japanese, "閱讀行為") => "読書時の操作",
+        (Language::SimplifiedChinese, "畫質與效能") => "画质与性能",
+        (Language::English, "畫質與效能") => "Quality & performance",
+        (Language::Japanese, "畫質與效能") => "画質とパフォーマンス",
+        (Language::SimplifiedChinese, "雙頁・右至左") => "双页・从右到左",
+        (Language::English, "雙頁・右至左") => "Spread · RTL",
+        (Language::Japanese, "雙頁・右至左") => "見開き・右から左",
+        (Language::SimplifiedChinese, "雙頁・左至右") => "双页・从左到右",
+        (Language::English, "雙頁・左至右") => "Spread · LTR",
+        (Language::Japanese, "雙頁・左至右") => "見開き・左から右",
+        (Language::SimplifiedChinese, "直向連續") => "纵向连续",
+        (Language::English, "直向連續") => "Continuous",
+        (Language::Japanese, "直向連續") => "縦スクロール",
+        (Language::SimplifiedChinese, "全部關閉") => "全部关闭",
+        (Language::English, "全部關閉") => "Off",
+        (Language::Japanese, "全部關閉") => "すべてオフ",
+        (Language::SimplifiedChinese, "{n} 項開啟") => "已开启 {n} 项",
+        (Language::English, "{n} 項開啟") => "Enabled: {n}",
+        (Language::Japanese, "{n} 項開啟") => "{n} 項目オン",
+        (Language::SimplifiedChinese, "左鍵上一頁") => "左键上一页",
+        (Language::English, "左鍵上一頁") => "Left: previous",
+        (Language::Japanese, "左鍵上一頁") => "左で前へ",
+        (Language::SimplifiedChinese, "左鍵下一頁") => "左键下一页",
+        (Language::English, "左鍵下一頁") => "Left: next",
+        (Language::Japanese, "左鍵下一頁") => "左で次へ",
+        (Language::SimplifiedChinese, "依點擊位置") => "按点击位置",
+        (Language::English, "依點擊位置") => "By position",
+        (Language::Japanese, "依點擊位置") => "位置に応じる",
+        (Language::SimplifiedChinese, "自動") => "自动",
+        (Language::English, "自動") => "Auto",
+        (Language::Japanese, "自動") => "自動",
+        (Language::SimplifiedChinese, "雙線性") => "双线性",
+        (Language::English, "雙線性") => "Bilinear",
+        (Language::Japanese, "雙線性") => "バイリニア",
+        (Language::SimplifiedChinese, "{n} 頁") => "{n} 页",
+        (Language::English, "{n} 頁") => "{n}",
+        (Language::Japanese, "{n} 頁") => "{n} ページ",
+        (Language::SimplifiedChinese, "啟用") => "启用",
+        (Language::English, "啟用") => "Enable",
+        (Language::Japanese, "啟用") => "有効にする",
+        (Language::SimplifiedChinese, "重設") => "重置",
+        (Language::English, "重設") => "Reset",
+        (Language::Japanese, "重設") => "リセット",
+        (Language::SimplifiedChinese, "每頁都看過並從末頁切換到下一部作品後，整部作品及附帶檔案都會移到回收桶。要啟用此設定嗎？") => "看过每一页并从末页切换到下一部作品后，整部作品及附带文件都会移到回收站。要启用此设置吗？",
+        (Language::English, "每頁都看過並從末頁切換到下一部作品後，整部作品及附帶檔案都會移到回收桶。要啟用此設定嗎？") => "After you view every page and go from the last page to the next work, the entire work and any accompanying files will move to the Trash. Enable this setting?",
+        (Language::Japanese, "每頁都看過並從末頁切換到下一部作品後，整部作品及附帶檔案都會移到回收桶。要啟用此設定嗎？") => "全ページを閲覧し、最終ページから次の作品に移動すると、付属ファイルを含む作品全体がゴミ箱に移動します。有効にしますか？",
+        (Language::SimplifiedChinese, "要恢復預設閱讀設定並清除此作品的手動配對嗎？") => "要恢复默认阅读设置并清除此作品的手动配对吗？",
+        (Language::English, "要恢復預設閱讀設定並清除此作品的手動配對嗎？") => "Restore the default reading settings and clear manual page grouping for this work?",
+        (Language::Japanese, "要恢復預設閱讀設定並清除此作品的手動配對嗎？") => "この作品の読書設定を既定値に戻し、手動で指定したページの組み合わせを消去しますか？",
         (Language::SimplifiedChinese, "頁面總覽") => "页面总览",
         (Language::English, "頁面總覽") => "Page overview",
         (Language::Japanese, "頁面總覽") => "ページ一覧",
@@ -3158,7 +3222,7 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::Japanese, "雙頁由右至左排列  (R)") => "見開きを右から左に配置  (R)",
         (Language::SimplifiedChinese, "滑鼠翻頁按鍵") => "鼠标翻页按键",
         (Language::English, "滑鼠翻頁按鍵") => "Mouse page buttons",
-        (Language::Japanese, "滑鼠翻頁按鍵") => "マウスのページ送りボタン",
+        (Language::Japanese, "滑鼠翻頁按鍵") => "マウスのページ送り",
         (Language::SimplifiedChinese, "顯示檔案資訊  (I)") => "显示文件信息  (I)",
         (Language::English, "顯示檔案資訊  (I)") => "Show file info  (I)",
         (Language::Japanese, "顯示檔案資訊  (I)") => "ファイル情報を表示  (I)",
@@ -3173,7 +3237,7 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::Japanese, "僅預覽第一張") => "先頭フレームのみ",
         (Language::SimplifiedChinese, "讀完換作品時") => "读完切换作品时",
         (Language::English, "讀完換作品時") => "After finishing a work",
-        (Language::Japanese, "讀完換作品時") => "読了して次の作品へ進むとき",
+        (Language::Japanese, "讀完換作品時") => "読了後の動作",
         (Language::SimplifiedChinese, "無動作") => "无操作",
         (Language::English, "無動作") => "Do nothing",
         (Language::Japanese, "無動作") => "何もしない",
@@ -3199,19 +3263,19 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
             "左键上一页、右键下一页"
         }
         (Language::English, "左鍵上一頁、右鍵下一頁") => {
-            "Left: previous page, right: next page"
+            "Left: back, right: next"
         }
         (Language::Japanese, "左鍵上一頁、右鍵下一頁") => {
-            "左クリックで前のページ、右クリックで次のページ"
+            "左：前へ　右：次へ"
         }
         (Language::SimplifiedChinese, "左鍵下一頁、右鍵上一頁") => {
             "左键下一页、右键上一页"
         }
         (Language::English, "左鍵下一頁、右鍵上一頁") => {
-            "Left: next page, right: previous page"
+            "Left: next, right: back"
         }
         (Language::Japanese, "左鍵下一頁、右鍵上一頁") => {
-            "左クリックで次のページ、右クリックで前のページ"
+            "左：次へ　右：前へ"
         }
         (Language::SimplifiedChinese, "全螢幕  (F11)") => "全屏  (F11)",
         (Language::English, "全螢幕  (F11)") => "Fullscreen  (F11)",
@@ -3336,7 +3400,7 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::Japanese, "清單") => "リスト",
         (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
         (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
-        (Language::Japanese, "縮圖工作執行緒") => "サムネイルの処理スレッド数",
+        (Language::Japanese, "縮圖工作執行緒") => "サムネイルのスレッド数",
         (Language::SimplifiedChinese, "抑制漫畫摩爾紋") => "抑制漫画摩尔纹",
         (Language::English, "抑制漫畫摩爾紋") => "Reduce manga moiré",
         (Language::Japanese, "抑制漫畫摩爾紋") => "漫画のモアレを軽減",
@@ -3345,7 +3409,7 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::Japanese, "預讀頁數") => "先読みページ数",
         (Language::SimplifiedChinese, "縮放演算法") => "缩放算法",
         (Language::English, "縮放演算法") => "Resampling",
-        (Language::Japanese, "縮放演算法") => "拡大縮小フィルター",
+        (Language::Japanese, "縮放演算法") => "拡縮フィルター",
         (Language::SimplifiedChinese, "雙線性（快速）") => "双线性（快速）",
         (Language::English, "雙線性（快速）") => "Bilinear (Fast)",
         (Language::Japanese, "雙線性（快速）") => "バイリニア（高速）",
@@ -3374,7 +3438,7 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::English, "自動（全速）") => "Auto (Full Speed)",
         (Language::Japanese, "自動（全速）") => "自動（全速）",
         (Language::SimplifiedChinese, "自訂執行緒數") => "自定义线程数",
-        (Language::English, "自訂執行緒數") => "Custom Worker Count",
+        (Language::English, "自訂執行緒數") => "Custom workers",
         (Language::Japanese, "自訂執行緒數") => "スレッド数を指定",
         (Language::Japanese, "縮圖大小") => "サムネイルサイズ",
         (Language::SimplifiedChinese, "這個資料夾裡沒有支援的圖片或壓縮檔") => {
@@ -4306,6 +4370,14 @@ enum Fit {
 }
 
 impl Fit {
+    fn label(self, lang: Language) -> String {
+        match self {
+            Fit::Window => tr(lang, "視窗").to_owned(),
+            Fit::Width => tr(lang, "寬度").to_owned(),
+            Fit::Original => tr(lang, "原寸").to_owned(),
+            Fit::Fixed(p) => format!("{p}%"),
+        }
+    }
     fn page_size(self, texture_size: egui::Vec2, original_size: Option<egui::Vec2>) -> egui::Vec2 {
         match self {
             Self::Fixed(_) => original_size.unwrap_or(texture_size),
@@ -4339,19 +4411,6 @@ impl Fit {
         };
         next.map_or(self, |&preset| Self::Fixed(preset))
     }
-}
-
-fn view_menu(ui: &mut egui::Ui, lang: Language, contents: impl FnOnce(&mut egui::Ui)) {
-    // Let the menu grow past egui's default popup height on large displays,
-    // but keep the bottom controls reachable in short or high-DPI windows.
-    let height = (ui.ctx().screen_rect().bottom()
-        - ui.max_rect().bottom()
-        - ui.spacing().menu_margin.sum().y)
-        .max(ui.spacing().interact_size.y);
-    ui.menu_button(tr(lang, "檢視"), |ui| {
-        ui.set_max_height(height);
-        egui::ScrollArea::vertical().show(ui, contents);
-    });
 }
 
 fn reader_zoom_wheel(input: &egui::InputState, panel: egui::Rect, page_jump_open: bool) -> f32 {
@@ -4718,6 +4777,7 @@ struct App {
     playback_interval_text: String,
     playback_error: Option<String>,
     about_open: bool,
+    menu_confirmation: Option<reader_menu::Confirmation>,
     thumb_size: f32,
     // 連續閱讀（自動切換上一個 / 下一個壓縮檔或資料夾）
     nav_start: Option<NavStart>,
@@ -4955,6 +5015,7 @@ impl App {
             playback_interval_text: "1.0".to_string(),
             playback_error: None,
             about_open: false,
+            menu_confirmation: None,
             thumb_size: 170.0,
             nav_start: None,
             last_switch: None,
@@ -7842,7 +7903,7 @@ impl eframe::App for App {
         // Leave activation keys with focused controls, including when Tab moves focus this frame.
         let control_owns_activation = icons::control_has_keyboard_focus(ctx)
             || ctx.input(|input| input.key_pressed(egui::Key::Tab));
-        let settings_was_open = self.about_open || self.playback_settings_open;
+        let settings_was_open = self.settings_open();
         let preview_was_open = self.quick_preview.is_open();
         let preview_entry = self.selected_thumb.and_then(|index| {
             self.entries.get(index).filter(|entry| {
@@ -7926,6 +7987,7 @@ impl eframe::App for App {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.about_open = false;
+            self.menu_confirmation = None;
             self.playback_settings_open = false;
             self.playback_error = None;
         }
@@ -8510,259 +8572,12 @@ impl eframe::App for App {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
-                        view_menu(ui, lang, |ui| {
-                            ui.set_min_width(190.0);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            if ui
-                                .checkbox(&mut self.show_sidebar, tr(lang, "顯示側邊欄"))
-                                .changed()
-                            {
-                                self.state.show_sidebar = Some(self.show_sidebar);
-                                self.state.save();
-                            }
-                            ui.checkbox(&mut show_file_info, tr(lang, "顯示檔案資訊  (I)"));
-                            let jump_to_page = egui::Button::new(tr(lang, "跳到頁面…"))
-                                .shortcut_text(ctx.format_shortcut(&page_jump::SHORTCUT));
-                            if ui.add_enabled(can_jump_to_page, jump_to_page).clicked() {
-                                self.open_page_jump();
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            ui.menu_button(tr(lang, "閱讀模式"), |ui| {
-                                for (continuous, label) in
-                                    [(false, "逐頁閱讀"), (true, "直向連續捲動")]
-                                {
-                                    let choice = ui.radio(
-                                        self.continuous_reading == continuous,
-                                        tr(lang, label),
-                                    );
-                                    if choice.clicked() {
-                                        self.set_continuous_reading(continuous, ctx);
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                            if ui
-                                .add_enabled(
-                                    self.book.is_some(),
-                                    egui::Button::new(tr(lang, "重設此作品閱讀設定")),
-                                )
-                                .clicked()
-                            {
-                                self.reset_book_preferences(ctx);
-                                ui.close_menu();
-                            }
-                            let paged_controls = !self.continuous_reading || self.book.is_none();
-                            ui.add_enabled(
-                                paged_controls,
-                                egui::Checkbox::new(&mut self.spread, tr(lang, "雙頁並排  (S)")),
-                            );
-                            ui.add_enabled(
-                                paged_controls,
-                                egui::Checkbox::new(
-                                    &mut self.cover_alone,
-                                    tr(lang, "封面單獨顯示  (C)"),
-                                ),
-                            );
-                            ui.menu_button(tr(lang, "讀完換作品時"), |ui| {
-                                for (action, label) in [
-                                    (FinishAction::None, "無動作"),
-                                    (FinishAction::MarkRead, "標記已讀"),
-                                    (FinishAction::Recycle, "移到回收桶"),
-                                ] {
-                                    if ui
-                                        .radio(self.state.finish_action == action, tr(lang, label))
-                                        .clicked()
-                                    {
-                                        if self.state.finish_action != action {
-                                            finish_action = Some(action);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                            ui.add_enabled(
-                                paged_controls,
-                                egui::Checkbox::new(
-                                    &mut self.rtl,
-                                    tr(lang, "雙頁由右至左排列  (R)"),
-                                ),
-                            );
-                            ui.separator();
-                            ui.menu_button(tr(lang, "滑鼠翻頁按鍵"), |ui| {
-                                if !paged_controls {
-                                    ui.label(tr(lang, "左鍵點畫面上半區回上一頁，下半區到下一頁"));
-                                    return;
-                                }
-                                let previous = self.state.mouse_left_button_next;
-                                for (left_next, label) in [
-                                    (false, "左鍵上一頁、右鍵下一頁"),
-                                    (true, "左鍵下一頁、右鍵上一頁"),
-                                ] {
-                                    if ui
-                                        .radio_value(
-                                            &mut self.state.mouse_left_button_next,
-                                            left_next,
-                                            tr(lang, label),
-                                        )
-                                        .clicked()
-                                    {
-                                        ui.close_menu();
-                                    }
-                                }
-                                if self.state.mouse_left_button_next != previous {
-                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
-                                }
-                            });
-                            ui.separator();
-                            ui.add_enabled_ui(paged_controls, |ui| {
-                                ui.radio_value(
-                                    &mut self.fit,
-                                    Fit::Window,
-                                    tr(lang, "符合視窗  (1)"),
-                                );
-                                ui.radio_value(
-                                    &mut self.fit,
-                                    Fit::Width,
-                                    tr(lang, "符合寬度  (2)"),
-                                );
-                                ui.radio_value(
-                                    &mut self.fit,
-                                    Fit::Original,
-                                    tr(lang, "原始大小  (3)"),
-                                );
-                                let fixed_zoom = tr(lang, "固定縮放比例");
-                                let label = match self.fit {
-                                    Fit::Fixed(percent) => format!("{fixed_zoom} ({percent}%)"),
-                                    _ => fixed_zoom.to_owned(),
-                                };
-                                ui.menu_button(label, |ui| {
-                                    for percent in FIXED_ZOOM_PRESETS {
-                                        let label = if percent == 100 {
-                                            tr(lang, "100%（重設倍率）").to_owned()
-                                        } else {
-                                            format!("{percent}%")
-                                        };
-                                        if ui
-                                            .radio_value(&mut self.fit, Fit::Fixed(percent), label)
-                                            .clicked()
-                                        {
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                            });
-                            ui.menu_button(tr(lang, "縮放演算法"), |ui| {
-                                for (filter, label) in [
-                                    (Resampling::Linear, "雙線性（快速）"),
-                                    (Resampling::Bicubic, "雙三次（Bicubic）"),
-                                    (Resampling::Lanczos3, "Lanczos3"),
-                                ] {
-                                    if ui
-                                        .radio_value(
-                                            &mut self.state.resampling,
-                                            filter,
-                                            tr(lang, label),
-                                        )
-                                        .clicked()
-                                    {
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                            ui.menu_button(tr(lang, "預讀頁數"), |ui| {
-                                for count in PREFETCH_OPTIONS {
-                                    if ui
-                                        .radio(
-                                            self.state.prefetch_pages() == count,
-                                            count.to_string(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.state.prefetch_pages = Some(count);
-                                        self.state.save();
-                                        ctx.request_repaint();
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                            ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
-                                ui.add_enabled_ui(
-                                    self.book.is_some() && self.video_player.is_none(),
-                                    |ui| {
-                                        for (rotation, label) in [
-                                            (self.rotation.left(), "向左旋轉 90°"),
-                                            (self.rotation.right(), "向右旋轉 90°"),
-                                            (Rotation::default(), "重設旋轉"),
-                                        ] {
-                                            if ui.button(tr(lang, label)).clicked() {
-                                                self.rotation = rotation;
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                            ui.checkbox(&mut self.trim_margins, tr(lang, "自動裁白邊"));
-                            ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
-                            ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
-                            ui.checkbox(&mut self.state.reduce_moire, tr(lang, "抑制漫畫摩爾紋"));
-                            ui.separator();
-                            ui.menu_button(tr(lang, "縮圖模式"), |ui| {
-                                for (mode, label) in [
-                                    (ThumbnailMode::Standard, "一般模式"),
-                                    (ThumbnailMode::Compact, "緊密模式"),
-                                ] {
-                                    let choice = ui.radio_value(
-                                        &mut self.state.thumbnail_mode,
-                                        mode,
-                                        tr(lang, label),
-                                    );
-                                    if choice.changed() {
-                                        self.scroll_to_selected |= self.selected_thumb.is_some();
-                                        self.save_due =
-                                            Some(Instant::now() + Duration::from_secs(1));
-                                    }
-                                    if choice.clicked() {
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                            ui.menu_button(tr(lang, "縮圖工作執行緒"), |ui| {
-                                let previous = self.state.thumbnail_workers;
-                                let capacity = self.thumb_worker_capacity;
-                                if ui
-                                    .selectable_label(
-                                        previous.is_none(),
-                                        format!("{}  ({capacity})", tr(lang, "自動（全速）")),
-                                    )
-                                    .clicked()
-                                {
-                                    self.state.thumbnail_workers = None;
-                                }
-                                let mut count = self.state.thumbnail_worker_count(capacity);
-                                if ui
-                                    .add_enabled(
-                                        capacity > 1,
-                                        egui::Slider::new(&mut count, 1..=capacity)
-                                            .text(tr(lang, "自訂執行緒數")),
-                                    )
-                                    .changed()
-                                {
-                                    self.state.thumbnail_workers = Some(count);
-                                }
-                                if self.state.thumbnail_workers != previous {
-                                    self.job_queue.set_worker_limit(
-                                        self.state.thumbnail_worker_count(capacity),
-                                    );
-                                    self.save_due = Some(Instant::now() + Duration::from_secs(1));
-                                }
-                            });
-                            if ui.button(tr(lang, "全螢幕  (F11)")).clicked() {
-                                toggle_fullscreen = true;
-                                ui.close_menu();
-                            }
-                        });
+                        self.view_menu(
+                            ui,
+                            can_jump_to_page,
+                            &mut show_file_info,
+                            &mut toggle_fullscreen,
+                        );
                         ui.menu_button(tr(lang, "自動播放"), |ui| {
                             if ui.button(tr(lang, "播放")).clicked() {
                                 self.start_playback(false);
@@ -8802,22 +8617,7 @@ impl eframe::App for App {
                             ui.radio_value(&mut self.sort.asc, true, tr(lang, "遞增"));
                             ui.radio_value(&mut self.sort.asc, false, tr(lang, "遞減"));
                         });
-                        ui.menu_button(tr(lang, "語言"), |ui| {
-                            ui.set_min_width(140.0);
-                            let names = lang.language_names();
-                            ui.radio_value(
-                                &mut self.state.language,
-                                Language::TraditionalChinese,
-                                names[0],
-                            );
-                            ui.radio_value(
-                                &mut self.state.language,
-                                Language::SimplifiedChinese,
-                                names[1],
-                            );
-                            ui.radio_value(&mut self.state.language, Language::English, names[2]);
-                            ui.radio_value(&mut self.state.language, Language::Japanese, names[3]);
-                        });
+                        self.settings_menu(ui, &mut finish_action);
                         ui.menu_button(tr(lang, "說明"), |ui| {
                             if ui.button(tr(lang, "關於 RY MangaReader")).clicked() {
                                 self.about_open = true;
@@ -8838,7 +8638,7 @@ impl eframe::App for App {
                 self.state.save();
             }
 
-            overlay_blocks_input |= self.about_open || self.playback_settings_open;
+            overlay_blocks_input |= self.settings_open();
             if self.about_open {
                 // 統計數字最多每秒更新一次，避免每一幀都掃描快取目錄。
                 let stale = self
@@ -9122,12 +8922,7 @@ impl eframe::App for App {
                                     self.set_continuous_reading(!is_cont, ctx);
                                 }
                                 if !is_cont {
-                                    let fit_label = match self.fit {
-                                        Fit::Window => tr(lang, "視窗").to_owned(),
-                                        Fit::Width => tr(lang, "寬度").to_owned(),
-                                        Fit::Original => tr(lang, "原寸").to_owned(),
-                                        Fit::Fixed(p) => format!("{p}%"),
-                                    };
+                                    let fit_label = self.fit.label(lang);
                                     if icons::mode_chip(
                                         ui,
                                         &fit_label,
@@ -9465,8 +9260,11 @@ impl eframe::App for App {
             }
         }
 
+        if !foreground_blocks_input {
+            self.confirm_menu_action(ctx, &mut finish_action);
+        }
         // ── 中央顯示區 ──
-        if settings_was_open != (self.about_open || self.playback_settings_open) {
+        if settings_was_open != self.settings_open() {
             ctx.request_repaint();
         }
         let has_book = self.book.is_some();

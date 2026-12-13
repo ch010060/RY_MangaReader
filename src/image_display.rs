@@ -122,6 +122,10 @@ impl AutoTone {
 pub(crate) struct Rotation(u8);
 
 impl Rotation {
+    pub(crate) fn degrees(self) -> u16 {
+        u16::from(self.0) * 90
+    }
+
     pub(crate) fn right(self) -> Self {
         Self((self.0 + 1) % 4)
     }
