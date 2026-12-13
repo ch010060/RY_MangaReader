@@ -6139,11 +6139,15 @@ impl App {
             .copied()
             .zip(geometry)
             .filter_map(|((id, source, _), page)| {
-                ResizeRequest::new(
+                ResizeRequest::cropped(
                     id,
                     source.as_ref()?,
-                    self.rotation.size(page.texture_size) * scale * pixels_per_point,
+                    self.rotation
+                        .size(egui::vec2(page.size.x, page.texture_size.y))
+                        * scale
+                        * pixels_per_point,
                     self.image.resampling,
+                    self.rotation.source_rect(page.uv()),
                 )
             })
             .collect()
@@ -7660,6 +7664,7 @@ struct PaintPage {
     index: usize,
     texture: egui::TextureId,
     original: egui::TextureId,
+    source_width: f32,
     geometry: reader_tools::PageGeometry,
 }
 
@@ -7802,6 +7807,7 @@ mod reader_continuity_tests {
                 index: i,
                 texture: egui::TextureId::User(i as u64),
                 original: egui::TextureId::User(i as u64),
+                source_width: 204.0,
                 geometry: reader_tools::PageGeometry::single(egui::vec2(201.0, 300.0)),
             });
             pages[0].geometry.texture_size = egui::vec2(204.0, 280.0);
@@ -7837,12 +7843,13 @@ mod reader_continuity_tests {
                 mesh.calc_bounds().intersect(s.clip_rect)
             })
             .collect();
-        let [padding, left, right] = bounds.as_slice() else {
-            panic!("expected a white margin and two pages")
+        let [padding, edge, left, right] = bounds.as_slice() else {
+            panic!("expected a white margin, clamped edge and two pages")
         };
         assert_eq!(padding.bottom(), left.top());
         assert_eq!(padding.right(), right.left());
-        assert_eq!(left.right(), right.left());
+        assert_eq!(left.right(), edge.left());
+        assert_eq!(edge.right(), right.left());
         assert_eq!(left.bottom(), right.bottom());
     }
 
@@ -7861,6 +7868,7 @@ mod reader_continuity_tests {
                             index: 0,
                             texture,
                             original: texture,
+                            source_width: 100.0,
                             geometry: reader_tools::PageGeometry::single(egui::vec2(200.0, 300.0)),
                         }],
                         PagePaintOptions {
@@ -7939,9 +7947,6 @@ fn paint_pages(
             egui::pos2(slot.left(), rect.top()),
             egui::pos2(slot.right(), rect.bottom()),
         );
-        let u = -page.geometry.offset.x / page.geometry.texture_size.x;
-        let width = page.geometry.size.x / page.geometry.texture_size.x;
-        let uv = egui::Rect::from_min_size(egui::pos2(u, 0.0), egui::vec2(width, 1.0));
         // Restore only the blank rows needed to line up the two halves. Never
         // fill behind transparent artwork or draw over the join.
         for (top, bottom) in [(slot.top(), rect.top()), (rect.bottom(), slot.bottom())] {
@@ -7957,7 +7962,14 @@ fn paint_pages(
                 painter.add(mesh);
             }
         }
-        rotation.paint(painter, page.texture, image_rect, uv);
+        // Resampled textures already exclude the gutter. Raw textures (linear
+        // mode or a fast turn) need a clamp at the last retained texel center.
+        let uv = if page.texture == page.original {
+            page.geometry.uv()
+        } else {
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.))
+        };
+        rotation.paint_page(painter, page.texture, image_rect, uv, page.source_width);
         if image_rect.intersect(painter.clip_rect()).is_positive() {
             presented.push(page.index);
         }
@@ -9642,6 +9654,7 @@ impl eframe::App for App {
                         index: *page,
                         texture: self.resampler.texture(original.id()),
                         original: original.id(),
+                        source_width: rotation.size(original.size_vec2()).x,
                         geometry,
                     })
                     .collect();

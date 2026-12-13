@@ -21,6 +21,14 @@ pub(super) struct PageGeometry {
 }
 
 impl PageGeometry {
+    pub fn uv(self) -> Rect {
+        let u = -self.offset.x / self.texture_size.x;
+        Rect::from_min_size(
+            egui::pos2(u, 0.0),
+            egui::vec2(self.size.x / self.texture_size.x, 1.0),
+        )
+    }
+
     pub fn single(size: Vec2) -> Self {
         Self {
             size,

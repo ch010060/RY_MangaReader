@@ -193,6 +193,43 @@ impl Rotation {
         }
     }
 
+    // Linear filtering clamps only at actual texture boundaries. Repeat the
+    // innermost texel over its outer half instead of blending in the gutter.
+    pub(crate) fn paint_page(
+        self,
+        painter: &egui::Painter,
+        id: egui::TextureId,
+        mut rect: egui::Rect,
+        mut uv: egui::Rect,
+        source_width: f32,
+    ) {
+        let half = 0.5 / source_width;
+        let dx = rect.width() * half / uv.width();
+        let mut edge = rect;
+        if uv.left() > half {
+            rect.min.x += dx;
+            edge.max.x = rect.min.x;
+            uv.min.x += half;
+            self.paint(
+                painter,
+                id,
+                edge,
+                egui::Rect::from_x_y_ranges(uv.min.x..=uv.min.x, 0.0..=1.0),
+            );
+        } else if uv.right() < 1.0 - half {
+            rect.max.x -= dx;
+            edge.min.x = rect.max.x;
+            uv.max.x -= half;
+            self.paint(
+                painter,
+                id,
+                edge,
+                egui::Rect::from_x_y_ranges(uv.max.x..=uv.max.x, 0.0..=1.0),
+            );
+        }
+        self.paint(painter, id, rect, uv);
+    }
+
     pub(crate) fn paint(
         self,
         painter: &egui::Painter,
@@ -231,12 +268,46 @@ impl Rotation {
             _ => egui::pos2(x, y),
         }
     }
+
+    pub(crate) fn source_rect(self, uv: egui::Rect) -> egui::Rect {
+        egui::Rect::from_two_pos(
+            self.uv(egui::Vec2::ZERO, uv),
+            self.uv(egui::vec2(1., 1.), uv),
+        )
+    }
 }
+
+// Integer source bounds are part of the cache key. The same page can be
+// regrouped or rotated without changing its texture ID or destination size.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SourceRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl SourceRect {
+    fn new(size: [usize; 2], uv: egui::Rect) -> Self {
+        let pixels = |t: f32, n: usize| (t.clamp(0., 1.) * n as f32).round() as u32;
+        let x = pixels(uv.left(), size[0]);
+        let y = pixels(uv.top(), size[1]);
+        Self {
+            x,
+            y,
+            w: pixels(uv.right(), size[0]) - x,
+            h: pixels(uv.bottom(), size[1]) - y,
+        }
+    }
+}
+
+const FULL: egui::Rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ResizeKey {
     // A new decoded image (including a crop/tone change) has a new texture ID.
     source: egui::TextureId,
+    crop: SourceRect,
     size: [u32; 2],
     filter: Resampling,
 }
@@ -253,6 +324,16 @@ impl ResizeRequest {
         target: egui::Vec2,
         filter: Resampling,
     ) -> Option<Self> {
+        Self::cropped(source, image, target, filter, FULL)
+    }
+
+    pub(crate) fn cropped(
+        source: egui::TextureId,
+        image: &Arc<egui::ColorImage>,
+        target: egui::Vec2,
+        filter: Resampling,
+        uv: egui::Rect,
+    ) -> Option<Self> {
         if filter == Resampling::Linear
             || !target.is_finite()
             || target.min_elem() <= 0.0
@@ -264,9 +345,11 @@ impl ResizeRequest {
             target.x.round().max(1.0) as u32,
             target.y.round().max(1.0) as u32,
         ];
-        (size.map(|n| n as usize) != image.size).then(|| Self {
+        let crop = SourceRect::new(image.size, uv);
+        (crop.w > 0 && crop.h > 0 && size != [crop.w, crop.h]).then(|| Self {
             key: ResizeKey {
                 source,
+                crop,
                 size,
                 filter,
             },
@@ -301,7 +384,7 @@ impl Resampler {
         std::thread::spawn(move || {
             let mut resizer = fir::Resizer::new();
             while let Ok(ResizeRequest { key, image }) = work.recv() {
-                let resized = resize(&mut resizer, &image, key.size, key.filter);
+                let resized = resize(&mut resizer, &image, key.size, key.filter, key.crop);
                 // Avoid retaining a worst-case scratch buffer after one large page.
                 if resizer.size_of_internal_buffers() > 32 << 20 {
                     resizer.reset_internal_buffers();
@@ -466,9 +549,10 @@ fn resize(
     source: &egui::ColorImage,
     size: [u32; 2],
     filter: Resampling,
+    crop: SourceRect,
 ) -> egui::ColorImage {
-    simd_resize(resizer, source, size, filter)
-        .unwrap_or_else(|| fallback_resize(source, size, filter))
+    simd_resize(resizer, source, size, filter, crop)
+        .unwrap_or_else(|| fallback_resize(source, size, filter, crop))
 }
 
 fn simd_resize(
@@ -476,6 +560,7 @@ fn simd_resize(
     source: &egui::ColorImage,
     size: [u32; 2],
     filter: Resampling,
+    crop: SourceRect,
 ) -> Option<egui::ColorImage> {
     if resizer.cpu_extensions() == fir::CpuExtensions::None {
         return None;
@@ -494,6 +579,8 @@ fn simd_resize(
         fir::PixelType::U8x4,
     )
     .ok()?;
+    // Clip before convolution so discarded white gutter pixels never tint the join.
+    let input = fir::images::CroppedImage::new(&input, crop.x, crop.y, crop.w, crop.h).ok()?;
     let mut output = egui::ColorImage::new(size.map(|n| n as usize), egui::Color32::TRANSPARENT);
     let mut dst = fir::images::Image::from_slice_u8(
         size[0],
@@ -513,13 +600,17 @@ fn fallback_resize(
     source: &egui::ColorImage,
     size: [u32; 2],
     filter: Resampling,
+    crop: SourceRect,
 ) -> egui::ColorImage {
     let pixels = source
         .pixels
-        .iter()
+        .chunks_exact(source.size[0])
+        .skip(crop.y as usize)
+        .take(crop.h as usize)
+        .flat_map(|row| &row[crop.x as usize..(crop.x + crop.w) as usize])
         .flat_map(|pixel| pixel.to_array())
         .collect();
-    let image = RgbaImage::from_raw(source.size[0] as u32, source.size[1] as u32, pixels).unwrap();
+    let image = RgbaImage::from_raw(crop.w, crop.h, pixels).unwrap();
     let resized = image::imageops::resize(&image, size[0], size[1], filter.filter());
     egui::ColorImage {
         size: size.map(|n| n as usize),
@@ -536,6 +627,55 @@ fn fallback_resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spread_filter_excludes_white_gutters_in_all_rotations() {
+        let mut resizer = fir::Resizer::new();
+        let mut rotation = Rotation::default();
+        for _ in 0..4 {
+            let mut image = egui::ColorImage::new([24, 24], egui::Color32::BLACK);
+            let uv = egui::Rect::from_x_y_ranges(0.0..=0.875, 0.0..=1.0);
+            let crop = SourceRect::new(image.size, rotation.source_rect(uv));
+            for y in 0..24 {
+                for x in 0..24 {
+                    if !(crop.x..crop.x + crop.w).contains(&x)
+                        || !(crop.y..crop.y + crop.h).contains(&y)
+                    {
+                        image[(x as usize, y as usize)] = egui::Color32::WHITE;
+                    }
+                }
+            }
+            assert_eq!(crop.w * crop.h, 21 * 24);
+            for filter in [Resampling::Bicubic, Resampling::Lanczos3] {
+                for size in [[9, 11], [39, 41]] {
+                    for output in [
+                        resize(&mut resizer, &image, size, filter, crop),
+                        fallback_resize(&image, size, filter, crop),
+                    ] {
+                        assert!(output.pixels.iter().all(|&p| p == egui::Color32::BLACK));
+                    }
+                }
+            }
+            rotation = rotation.right();
+        }
+    }
+
+    #[test]
+    fn opposite_gutters_do_not_share_a_resized_texture() {
+        let image = Arc::new(egui::ColorImage::new([32, 48], egui::Color32::WHITE));
+        let key = |x| {
+            ResizeRequest::cropped(
+                egui::TextureId::Managed(1),
+                &image,
+                egui::vec2(12., 20.),
+                Resampling::Lanczos3,
+                egui::Rect::from_x_y_ranges(x, 0.0..=1.0),
+            )
+            .unwrap()
+            .key
+        };
+        assert!(key(0.0..=0.875) != key(0.125..=1.0));
+    }
 
     fn request(n: u64) -> ResizeRequest {
         let image = Arc::new(egui::ColorImage::new([16, 24], egui::Color32::WHITE));
@@ -657,8 +797,9 @@ mod tests {
         let image = egui::ColorImage::new([68, 96], pixel);
         for filter in [Resampling::Lanczos3, Resampling::Bicubic] {
             for size in [[37, 53], [98, 139]] {
-                let actual = resize(&mut resizer, &image, size, filter);
-                let fallback = fallback_resize(&image, size, filter);
+                let crop = SourceRect::new(image.size, FULL);
+                let actual = resize(&mut resizer, &image, size, filter, crop);
+                let fallback = fallback_resize(&image, size, filter, crop);
                 assert_eq!(actual.pixels, fallback.pixels);
                 assert!(actual.pixels.iter().all(|&p| p == pixel));
             }
@@ -786,8 +927,9 @@ mod tests {
             row[4..8].fill(egui::Color32::WHITE);
         }
         let mut resizer = fir::Resizer::new();
-        let bicubic = resize(&mut resizer, &source, [7, 5], Resampling::Bicubic);
-        let lanczos = resize(&mut resizer, &source, [7, 5], Resampling::Lanczos3);
+        let crop = SourceRect::new(source.size, FULL);
+        let bicubic = resize(&mut resizer, &source, [7, 5], Resampling::Bicubic, crop);
+        let lanczos = resize(&mut resizer, &source, [7, 5], Resampling::Lanczos3, crop);
         assert_eq!(bicubic.size, [7, 5]);
         assert_eq!(lanczos.size, [7, 5]);
         assert_eq!(lanczos.pixels.len(), 35);

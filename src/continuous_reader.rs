@@ -453,6 +453,7 @@ impl App {
                     index: page,
                     texture: texture_id,
                     original: texture.id(),
+                    source_width: texture.size_vec2().x,
                     geometry: super::reader_tools::PageGeometry::single(size),
                 }],
                 PagePaintOptions {
