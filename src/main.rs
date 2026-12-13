@@ -810,9 +810,17 @@ fn load_wanted_page(
     }))
 }
 
-fn paged_work(first: usize, last: usize, waiting: bool, ahead: usize) -> std::ops::Range<usize> {
+fn paged_work(
+    first: usize,
+    last: usize,
+    waiting: bool,
+    ahead: usize,
+    backward: bool,
+) -> std::ops::Range<usize> {
     if waiting {
         first..last + 1
+    } else if backward {
+        first.saturating_sub(ahead)..last + 2
     } else {
         first.saturating_sub(1)..last + 1 + ahead
     }
@@ -820,10 +828,18 @@ fn paged_work(first: usize, last: usize, waiting: bool, ahead: usize) -> std::op
 
 #[test]
 fn busy_spreads_skip_queued_neighbors_then_reenable_prefetch() {
-    assert_eq!(paged_work(39, 40, false, 5), 38..46);
-    assert_eq!(paged_work(39, 40, true, 5), 39..41);
-    assert_eq!(paged_work(39, 40, false, 2), 38..43);
-    assert_eq!(paged_work(0, 0, false, 2), 0..3);
+    assert_eq!(paged_work(39, 40, false, 5, false), 38..46);
+    assert_eq!(paged_work(39, 40, true, 5, false), 39..41);
+    assert_eq!(paged_work(39, 40, false, 2, false), 38..43);
+    assert_eq!(paged_work(0, 0, false, 2, false), 0..3);
+}
+
+#[test]
+fn backward_turns_mirror_the_prefetch_budget_and_prioritize_pending_pages() {
+    assert_eq!(paged_work(39, 40, false, 5, true), 34..42);
+    assert_eq!(paged_work(39, 40, true, 5, true), 39..41);
+    assert_eq!(paged_work(1, 1, false, 5, true), 0..3);
+    assert_eq!(paged_work(0, 0, false, 5, true), 0..2);
 }
 
 fn spawn_page_workers(
@@ -4871,6 +4887,8 @@ struct App {
     // 背景解碼頁面
     page_tx: Sender<PageJob>,
     page_rx: Receiver<PageResult>,
+    // Last actual page turn, independent of the visual left/right arrangement.
+    prefetch_back: bool,
     page_gen: Arc<AtomicU64>,
     page_work: Arc<Mutex<std::ops::Range<usize>>>,
     page_request_id: u64,
@@ -5108,6 +5126,7 @@ impl App {
             page_rx,
             page_gen,
             page_work,
+            prefetch_back: false,
             page_request_id: 0,
             resampler: Resampler::new(ctx.clone()),
             rotation: Rotation::default(),
@@ -5923,6 +5942,7 @@ impl App {
     }
 
     fn reset_pages(&mut self) {
+        self.prefetch_back = false;
         self.resampler.clear();
         self.reset_decodes();
     }
@@ -6171,19 +6191,31 @@ impl App {
             }
         };
         let mut neighbors = Vec::new();
+        // Work outward from the current group. Keep the nearest group on
+        // the other side warm in case the reader immediately turns back.
+        let mut prev = first;
         let mut next = last + 1;
-        while next < window.end.min(len) {
-            let pages = group(next);
-            if pages[0] != next {
-                break;
+        while prev > window.start || next < window.end.min(len) {
+            for backward in [self.prefetch_back, !self.prefetch_back] {
+                let pages = if backward && prev > window.start {
+                    let pages = group(prev - 1);
+                    prev = pages[0];
+                    pages
+                } else if !backward && next < window.end.min(len) {
+                    let pages = group(next);
+                    if pages[0] != next {
+                        next = len;
+                        continue;
+                    }
+                    next += pages.len();
+                    pages
+                } else {
+                    continue;
+                };
+                if pages[0] > last || *pages.last().unwrap() < first {
+                    neighbors.push(self.resize_group(&pages, viewport, pixels_per_point));
+                }
             }
-            neighbors.push(self.resize_group(&pages, viewport, pixels_per_point));
-            next += pages.len();
-        }
-        if first > 0 {
-            let prev = group(first - 1);
-            let at = neighbors.len().min(1);
-            neighbors.insert(at, self.resize_group(&prev, viewport, pixels_per_point));
         }
         neighbors
     }
@@ -6217,11 +6249,14 @@ impl App {
         let pages = self.resolve_pages(ctx);
         if !self.continuous_reading {
             if let (Some(&first), Some(&last)) = (pages.first(), pages.last()) {
-                // Limit pending work to the new spread until its pixels are
-                // ready. Workers can then skip superseded jobs in the FIFO.
+                // A cold jump must supersede queued work. If the target is
+                // already in flight, keep useful neighbors running. Cancelling
+                // them on every turn can starve a sequence of expensive pages.
+                // New preloads still wait for the entire visible group.
                 let waiting = self.awaiting_visible_pages(&pages);
                 let ahead = self.state.prefetch_pages();
-                let mut range = paged_work(first, last, waiting, ahead);
+                let cold = waiting && pages.iter().any(|page| !self.cache.contains_key(page));
+                let mut range = paged_work(first, last, cold, ahead, self.prefetch_back);
                 if self.spread && !waiting {
                     range = self.spread_layout.complete_window(
                         range,
@@ -6292,6 +6327,7 @@ impl App {
             let Some(next) = self.spread_layout.deferred_target(first, last) else {
                 return;
             };
+            self.prefetch_back = next < first;
             self.page = next;
         }
         if self.spread_layout.has_turns() {
@@ -6398,6 +6434,7 @@ impl App {
         } else if first > 0 {
             // Resolve the group containing the immediately preceding page.
             self.seek_page(first - 1);
+            self.prefetch_back = true;
         } else {
             self.switch_book(false, true);
         }
@@ -8449,7 +8486,9 @@ impl eframe::App for App {
                 // While foreground work narrows the job range, retain nearby
                 // decoded images for a quick return. Drop stale entries before
                 // counting bytes and pending slots in the new window.
-                let keep = if waiting {
+                let keep = if waiting && self.prefetch_back {
+                    first.saturating_sub(self.state.prefetch_pages() + 1)..last + 3
+                } else if waiting {
                     first.saturating_sub(2)..last + self.state.prefetch_pages() + 2
                 } else {
                     window.clone()
@@ -8467,7 +8506,16 @@ impl eframe::App for App {
                             .filter(|s| matches!(s, Slot::Pending(_)))
                             .count(),
                     );
-                    for i in (last + 1..window.end.min(len)).chain((window.start..first).rev()) {
+                    let mut forward = last + 1..window.end.min(len);
+                    let mut backward = (window.start..first).rev();
+                    let reverse = self.prefetch_back;
+                    for i in std::iter::from_fn(|| {
+                        if reverse {
+                            backward.next().or_else(|| forward.next())
+                        } else {
+                            forward.next().or_else(|| backward.next())
+                        }
+                    }) {
                         if slots == 0 {
                             break;
                         }

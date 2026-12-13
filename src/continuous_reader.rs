@@ -205,6 +205,7 @@ impl App {
 
     pub(crate) fn seek_page(&mut self, page: usize) {
         self.spread_layout.cancel_turns();
+        self.prefetch_back = false;
         self.page = page;
         if self.continuous_reading {
             self.continuous.seek_to(page);
