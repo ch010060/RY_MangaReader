@@ -358,7 +358,7 @@ impl App {
     ) -> Option<Nav> {
         let ctx = ui.ctx();
         let lang = self.state.language;
-        let resampling = self.state.resampling;
+        let resampling = self.image.resampling;
         let looping = !matches!(self.playback, Playback::Forward | Playback::Reverse);
         let frames: Vec<_> = visible
             .clone()
@@ -448,7 +448,7 @@ impl App {
                     index: page,
                     texture: texture_id,
                     original: texture.id(),
-                    size,
+                    geometry: super::reader_tools::PageGeometry::single(size),
                 }],
                 PagePaintOptions {
                     scale,

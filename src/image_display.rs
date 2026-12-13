@@ -40,9 +40,49 @@ impl Resampling {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Gamma {
+    Darker,
+    #[default]
+    Neutral,
+    Lighter,
+    Lightest,
+}
+
+impl Gamma {
+    pub(crate) const PRESETS: [Self; 4] =
+        [Self::Darker, Self::Neutral, Self::Lighter, Self::Lightest];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Darker => "0.90",
+            Self::Neutral => "1.00",
+            Self::Lighter => "1.10",
+            Self::Lightest => "1.20",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Self {
+        Self::PRESETS
+            .into_iter()
+            .find(|p| p.label() == value)
+            .unwrap_or_default()
+    }
+
+    fn value(self) -> f32 {
+        match self {
+            Self::Darker => 0.9,
+            Self::Neutral => 1.0,
+            Self::Lighter => 1.1,
+            Self::Lightest => 1.2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AutoTone {
     pub(crate) brightness: bool,
     pub(crate) contrast: bool,
+    pub(crate) gamma: Gamma,
 }
 
 impl AutoTone {
@@ -71,6 +111,23 @@ impl AutoTone {
     }
 
     fn curve(self, image: &egui::ColorImage) -> Option<[u8; 256]> {
+        // Combine manual gamma and automatic corrections into one lookup per channel.
+        let (black, white, automatic) = if self.brightness || self.contrast {
+            self.auto_levels(image)
+        } else {
+            (0.0, 255.0, 1.0)
+        };
+        let exponent = automatic / self.gamma.value();
+        if black == 0.0 && white == 255.0 && exponent == 1.0 {
+            return None;
+        }
+        Some(std::array::from_fn(|i| {
+            let value = ((i as f32 - black) / (white - black)).clamp(0.0, 1.0);
+            (value.powf(exponent) * 255.0).round() as u8
+        }))
+    }
+
+    fn auto_levels(self, image: &egui::ColorImage) -> (f32, f32, f32) {
         let mut histogram = [0_usize; 256];
         let stride = (image.pixels.len() / 65_536).max(1) | 1;
         for pixel in image.pixels.iter().step_by(stride) {
@@ -82,7 +139,7 @@ impl AutoTone {
         }
         let count = histogram.iter().sum::<usize>();
         if count == 0 {
-            return None;
+            return (0.0, 255.0, 1.0);
         }
         let percentile = |percent: usize| {
             let rank = (count * percent).div_ceil(100);
@@ -108,13 +165,7 @@ impl AutoTone {
         } else {
             1.0
         };
-        if black == 0.0 && white == 255.0 && gamma == 1.0 {
-            return None;
-        }
-        Some(std::array::from_fn(|i| {
-            let value = ((i as f32 - black) / (white - black)).clamp(0.0, 1.0);
-            (value.powf(gamma) * 255.0).round() as u8
-        }))
+        (black, white, gamma)
     }
 }
 
@@ -667,6 +718,37 @@ mod tests {
     }
 
     #[test]
+    fn gamma_presets_adjust_midtones_and_preserve_endpoints_and_alpha() {
+        let gray = egui::Color32::from_gray;
+        let image = egui::ColorImage {
+            size: [4, 1],
+            pixels: vec![
+                gray(0),
+                gray(128),
+                gray(255),
+                egui::Color32::from_white_alpha(72),
+            ],
+        };
+        let midtones = Gamma::PRESETS.map(|gamma| {
+            let mut frames = [(image.clone(), Duration::ZERO)];
+            AutoTone {
+                gamma,
+                ..Default::default()
+            }
+            .apply(&mut frames);
+            let pixels = &frames[0].0.pixels;
+            assert_eq!(pixels[0], gray(0));
+            assert_eq!(pixels[2], gray(255));
+            assert_eq!(pixels[3].a(), 72);
+            assert_eq!(Gamma::parse(gamma.label()), gamma);
+            pixels[1].r()
+        });
+        assert_eq!(midtones[1], 128);
+        assert!(midtones.windows(2).all(|v| v[0] < v[1]));
+        assert_eq!(Gamma::parse("NaN"), Gamma::Neutral);
+    }
+
+    #[test]
     fn auto_brightness_and_contrast_are_independent_and_preserve_alpha() {
         let gray = egui::Color32::from_gray;
         let dark = egui::ColorImage {
@@ -679,7 +761,7 @@ mod tests {
         ];
         AutoTone {
             brightness: true,
-            contrast: false,
+            ..Default::default()
         }
         .apply(&mut frames);
         assert!(frames[0].0.pixels[1].r() > 112);
@@ -688,8 +770,8 @@ mod tests {
 
         let mut frames = vec![(dark, Duration::ZERO)];
         AutoTone {
-            brightness: false,
             contrast: true,
+            ..Default::default()
         }
         .apply(&mut frames);
         assert_eq!(frames[0].0.pixels[0], egui::Color32::BLACK);

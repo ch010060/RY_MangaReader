@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::{
-    egui, page_jump, theme, tr, App, FinishAction, Fit, Language, Resampling, ThumbnailMode,
+    egui, page_jump, theme, tr, App, FinishAction, Fit, Gamma, Language, Resampling, ThumbnailMode,
     FIXED_ZOOM_PRESETS, PREFETCH_OPTIONS,
 };
 use std::path::PathBuf;
@@ -216,9 +216,10 @@ impl App {
             });
             let n = [
                 self.trim_margins,
-                self.state.auto_tone.brightness,
-                self.state.auto_tone.contrast,
-                self.state.reduce_moire,
+                self.image.auto_tone.brightness,
+                self.image.auto_tone.contrast,
+                self.image.reduce_moire,
+                self.image.auto_tone.gamma != Gamma::Neutral,
             ]
             .into_iter()
             .filter(|on| *on)
@@ -230,9 +231,20 @@ impl App {
             };
             submenu(ui, tr(lang, "影像調整"), &effects, |ui| {
                 ui.checkbox(&mut self.trim_margins, tr(lang, "自動裁白邊"));
-                ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
-                ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
-                ui.checkbox(&mut self.state.reduce_moire, tr(lang, "抑制漫畫摩爾紋"));
+                ui.checkbox(&mut self.image.auto_tone.brightness, tr(lang, "自動亮度"));
+                ui.checkbox(&mut self.image.auto_tone.contrast, tr(lang, "自動對比"));
+                ui.checkbox(&mut self.image.reduce_moire, tr(lang, "抑制漫畫摩爾紋"));
+                ui.separator();
+                ui.label(tr(lang, "Gamma（1.00 為原始值）"));
+                ui.horizontal(|ui| {
+                    for preset in Gamma::PRESETS {
+                        ui.selectable_value(
+                            &mut self.image.auto_tone.gamma,
+                            preset,
+                            preset.label(),
+                        );
+                    }
+                });
             });
             ui.separator();
             let label = match self.state.thumbnail_mode {
@@ -328,7 +340,7 @@ impl App {
             );
             ui.separator();
             ui.colored_label(theme::ACCENT_TEXT, tr(lang, "畫質與效能"));
-            let filter = match self.state.resampling {
+            let filter = match self.image.resampling {
                 Resampling::Linear => tr(lang, "雙線性"),
                 Resampling::Bicubic => "Bicubic",
                 Resampling::Lanczos3 => "Lanczos3",
@@ -340,7 +352,7 @@ impl App {
                     (Resampling::Lanczos3, "Lanczos3"),
                 ] {
                     if ui
-                        .radio_value(&mut self.state.resampling, filter, tr(lang, label))
+                        .radio_value(&mut self.image.resampling, filter, tr(lang, label))
                         .clicked()
                     {
                         ui.close_menu();
