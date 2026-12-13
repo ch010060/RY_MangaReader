@@ -128,6 +128,10 @@ Video volume is retained when switching between videos and is remembered after r
 
 ### Other Reading Behavior
 
+- **View → Resampling** offers Bilinear (default), Bicubic, and Lanczos3. Bicubic and Lanczos3 pre-scale static pages in the background at the current display size. Both filters use SIMD acceleration when available and fall back to the original implementation otherwise. Animations and targets over the texture size limit use bilinear filtering.
+- **View → Reduce manga moiré** softens detected dense halftones on static grayscale artwork. Fine details may become lighter. The option is off by default, works with every scaling mode and is remembered. Preloaded and directly opened pages use the same steps. Margin trimming, brightness and contrast correction, and halftone processing run before scaling to the rotated layout. Source files stay unchanged.
+- In paged mode, the reader waits for the entire first page or spread to be ready. When jumping to a nonadjacent page, the previous view stays visible until the destination is ready. If a fast turn to an adjacent page outruns preloading, the reader keeps bilinear quality for that visit to avoid a second change in halftone patterns.
+- **View → Pages to preload** defaults to 5 pages ahead. Choose 1, 2, 3, 5, 8, or 10. The reader remembers this setting, completes the last spread and tries to keep the previous spread ready for backtracking. Continuous mode also preloads beyond the viewport. Memory limits may shorten the window.
 - **View → Show file info** is on by default and remembers your choice. In fullscreen reading, the page number fades after about a second. Turning off file info hides the page number too. Pinning details shows the filename, dimensions and zoom for each page when available. Leaving fullscreen clears the pin.
 - The pointer hides after two seconds of inactivity in fullscreen reading. Move the mouse to show it again.
 
