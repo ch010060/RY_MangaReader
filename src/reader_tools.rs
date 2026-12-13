@@ -2,8 +2,82 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::DecodedPage;
+use super::{DecodedPage, Fit, Rotation};
 use eframe::egui::{self, Pos2, Rect, Vec2};
+
+// Fractions of the retained texture, clockwise from the top. These stay valid
+// through texture downsizing, manual regrouping and changes of reading direction.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Trim {
+    removed: [f32; 4],
+    white: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PageGeometry {
+    pub size: Vec2,
+    pub texture_size: Vec2,
+    pub offset: Vec2,
+}
+
+impl PageGeometry {
+    pub fn single(size: Vec2) -> Self {
+        Self {
+            size,
+            texture_size: size,
+            offset: Vec2::ZERO,
+        }
+    }
+}
+
+// Both prefetch and paint supply pages in visual order, with rotation already
+// applied to the sizes. A cover or a landscape page keeps its own crop.
+pub(super) fn page_geometry(
+    fit: Fit,
+    rotation: Rotation,
+    mut pages: impl Iterator<Item = (Vec2, Trim)>,
+) -> impl Iterator<Item = PageGeometry> + Clone {
+    let pair = match (pages.next(), pages.next()) {
+        (Some(a), Some(b)) => [a, b],
+        (single, _) => {
+            return [single.map(|(size, _)| PageGeometry::single(size)), None]
+                .into_iter()
+                .flatten()
+        }
+    };
+    // Align by the original paper, not the height of the ink. Keep enough
+    // white space on BOTH pages to include every mark on either page.
+    let edges = pair.map(|(_, mut trim)| {
+        let turns = usize::from(rotation.degrees() / 90);
+        trim.removed.rotate_right(turns);
+        trim.white.rotate_right(turns);
+        trim
+    });
+    let full = [0, 1].map(|i| pair[i].0.y * (1.0 + edges[i].removed[0] + edges[i].removed[2]));
+    let fraction = |i: usize, side: usize| edges[i].removed[side] * pair[i].0.y / full[i];
+    let top = fraction(0, 0).min(fraction(1, 0));
+    let bottom = fraction(0, 2).min(fraction(1, 2));
+    [0, 1]
+        .map(|i| {
+            let height = match fit {
+                Fit::Window | Fit::Width => full[0].max(full[1]),
+                Fit::Original | Fit::Fixed(_) => full[i],
+            };
+            let texture_size = pair[i].0 * (height / full[i]);
+            // Only remove proven white padding on the two facing edges.
+            let gutter = texture_size.x * edges[i].white[if i == 0 { 1 } else { 3 }];
+            Some(PageGeometry {
+                size: egui::vec2(texture_size.x - gutter, height * (1.0 - top - bottom)),
+                texture_size,
+                offset: egui::vec2(
+                    if i == 0 { 0.0 } else { -gutter },
+                    height * (fraction(i, 0) - top),
+                ),
+            })
+        })
+        .into_iter()
+        .flatten()
+}
 
 // Work on the display copy before tone correction. Keep every dark mark,
 // including small page numbers, and never crop more than 20% from one side.
@@ -19,30 +93,33 @@ pub(super) fn trim_white_margins(page: &mut DecodedPage) {
     let rows = || image.pixels.chunks_exact(w);
     let blank = |row: &&[egui::Color32]| row.iter().copied().all(white);
     let pad = (w.min(h) / 100).max(3);
-    let top = rows()
-        .take(h / 5)
-        .take_while(blank)
-        .count()
-        .saturating_sub(pad);
-    let bottom = rows()
-        .rev()
-        .take(h / 5)
-        .take_while(blank)
-        .count()
-        .saturating_sub(pad);
+    let top = rows().take(h / 5).take_while(blank).count();
+    let bottom = rows().rev().take(h / 5).take_while(blank).count();
     let column = |x: &usize| rows().all(|row| white(row[*x]));
-    let left = (0..w / 5).take_while(column).count().saturating_sub(pad);
-    let right = (0..w)
-        .rev()
-        .take(w / 5)
-        .take_while(column)
-        .count()
-        .saturating_sub(pad);
+    let left = (0..w / 5).take_while(column).count();
+    let right = (0..w).rev().take(w / 5).take_while(column).count();
     if left + right + top + bottom == 0 || image.pixels.iter().copied().all(white) {
         return;
     }
+    let blank = [top, right, bottom, left];
+    let [top, right, bottom, left] = blank.map(|v| v.saturating_sub(pad));
     let width = w - left - right;
     let height = h - top - bottom;
+    let fraction = |[t, r, b, l]: [usize; 4]| {
+        [
+            t as f32 / height as f32,
+            r as f32 / width as f32,
+            b as f32 / height as f32,
+            l as f32 / width as f32,
+        ]
+    };
+    page.trim = Trim {
+        removed: fraction([top, right, bottom, left]),
+        white: fraction(blank.map(|v| v.min(pad))),
+    };
+    if width == w && height == h {
+        return;
+    }
     let original = page.original_size.unwrap_or(egui::vec2(w as f32, h as f32));
     page.uncropped_size = Some(original);
     if page.original_size.is_some() {
@@ -100,7 +177,69 @@ mod tests {
             preview_only: false,
             original_size: None,
             uncropped_size: None,
+            trim: Trim::default(),
         }
+    }
+
+    #[test]
+    fn pairs_fit_to_equal_height_without_distorting_or_changing_fixed_zoom() {
+        let pages = [vec2(600., 900.), vec2(1000., 1800.)];
+        for fit in [Fit::Window, Fit::Width, Fit::Original, Fit::Fixed(120)] {
+            let mut layout = page_geometry(
+                fit,
+                Rotation::default(),
+                pages.into_iter().map(|size| (size, Trim::default())),
+            );
+            let a = layout.next().unwrap();
+            let b = layout.next().unwrap();
+            assert_eq!(b.size, pages[1]);
+            assert_eq!(
+                a.size,
+                match fit {
+                    Fit::Window | Fit::Width => pages[0] * 2.0,
+                    _ => pages[0],
+                }
+            );
+            assert_eq!(a.size, a.texture_size);
+            assert_eq!(b.size, b.texture_size);
+        }
+    }
+
+    #[test]
+    fn pairs_share_vertical_crop_and_remove_only_blank_inner_padding() {
+        let mut normal = sample();
+        let mut marked = sample();
+        marked.frames[0].0[(0, 5)] = Color32::BLACK;
+        trim_white_margins(&mut normal);
+        trim_white_margins(&mut marked);
+        let sizes = |p: &DecodedPage| {
+            let [w, h] = p.frames[0].0.size;
+            (vec2(w as f32, h as f32), p.trim)
+        };
+        let a = sizes(&normal);
+        let b = sizes(&marked);
+        let measure = |pair: [_; 2], rotation| {
+            let mut geom = page_geometry(Fit::Window, rotation, pair.into_iter());
+            [geom.next().unwrap(), geom.next().unwrap()]
+        };
+        let [left, right] = measure([a, b], Rotation::default());
+        // Original y=30 maps to y=28 on both halves; the mark at x=0 survives.
+        assert!((left.offset.y + 3.0 - 28.0).abs() < 0.001);
+        assert_eq!(right.offset, Vec2::ZERO);
+        assert_eq!(left.size.y, right.size.y);
+        assert!((left.size.x - 163.0).abs() < 0.001);
+        assert!((right.size.x - b.0.x).abs() < 0.001);
+        // Regrouping and rotation change which edges meet, without decoding again.
+        let [left, right] = measure([b, a], Rotation::default());
+        assert!((left.size.x - (b.0.x - 3.0)).abs() < 0.001);
+        assert!((right.offset.x + 3.0).abs() < 0.001);
+        let [left, _] = measure([b, a], Rotation::default().right().right());
+        assert!((left.size.x - b.0.x).abs() < 0.001);
+        let single = page_geometry(Fit::Window, Rotation::default(), [a].into_iter())
+            .next()
+            .unwrap();
+        assert_eq!(single.size, a.0);
+        assert_eq!(single.offset, Vec2::ZERO);
     }
 
     #[test]

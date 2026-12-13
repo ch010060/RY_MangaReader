@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::{work_key, App, Book, Fit, State, FIXED_ZOOM_PRESETS};
+use super::{work_key, App, AutoTone, Book, Fit, Gamma, Resampling, State, FIXED_ZOOM_PRESETS};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, CONTROLS};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,15 @@ pub(super) struct ReadingPreferences {
 pub(super) struct BookPreferences {
     reading: ReadingPreferences,
     starts: GroupStarts,
+    // Older records and books with no image overrides inherit the browser defaults.
+    image: Option<ImageSettings>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ImageSettings {
+    pub(super) resampling: Resampling,
+    pub(super) auto_tone: AutoTone,
+    pub(super) reduce_moire: bool,
 }
 
 // Folder pages can move when the user sorts them. Archives and PDFs have
@@ -142,7 +151,27 @@ impl BookPreferences {
                 .ok()?
                 .as_ref(),
         );
-        (path.is_absolute() && fields.next().is_none()).then_some((path, Self { reading, starts }))
+        let image = if let Some(filter) = fields.next() {
+            Some(ImageSettings {
+                resampling: Resampling::parse(filter),
+                reduce_moire: fields.next()?.parse().ok()?,
+                auto_tone: AutoTone {
+                    brightness: fields.next()?.parse().ok()?,
+                    contrast: fields.next()?.parse().ok()?,
+                    gamma: Gamma::parse(fields.next()?),
+                },
+            })
+        } else {
+            None
+        };
+        (path.is_absolute() && fields.next().is_none()).then_some((
+            path,
+            Self {
+                reading,
+                starts,
+                image,
+            },
+        ))
     }
 
     pub(super) fn encode(&self, path: &Path) -> Option<String> {
@@ -150,15 +179,30 @@ impl BookPreferences {
         let path = utf8_percent_encode(path.to_str()?, ESCAPE);
         let starts = self.starts.encode();
         let p = self.reading;
-        Some(format!(
-            "book_preferences\t{}\t{}\t{}\t{}\t{}\t{}\t{starts}\t{path}\n",
+        let mut line = format!(
+            "book_preferences\t{}\t{}\t{}\t{}\t{}\t{}\t{starts}\t{path}",
             p.continuous,
             p.spread,
             p.rtl,
             p.cover_alone,
             p.fit.setting(),
             p.trim
-        ))
+        );
+        if let Some(image) = self.image {
+            use std::fmt::Write;
+            write!(
+                line,
+                "\t{}\t{}\t{}\t{}\t{}",
+                image.resampling.as_str(),
+                image.reduce_moire,
+                image.auto_tone.brightness,
+                image.auto_tone.contrast,
+                image.auto_tone.gamma.label()
+            )
+            .ok()?;
+        }
+        line.push('\n');
+        Some(line)
     }
 }
 
@@ -216,6 +260,9 @@ impl App {
             .map(|(prefs, book)| prefs.starts.indices(book))
             .unwrap_or_default();
         let p = saved.map_or_else(|| self.state.reading_defaults(), |(prefs, _)| prefs.reading);
+        self.image = saved
+            .and_then(|(prefs, _)| prefs.image)
+            .unwrap_or(self.state.image);
         self.continuous_reading = p.continuous;
         self.spread = p.spread;
         self.rtl = p.rtl;
@@ -225,15 +272,19 @@ impl App {
         *self.page_work.lock().unwrap() = 0..0;
     }
 
+    pub(super) fn restore_reading_defaults(&mut self, ctx: &eframe::egui::Context) {
+        self.set_continuous_reading(self.state.continuous_reading, ctx);
+        self.restore_reading(None);
+        self.paged_scroll_position = None;
+        ctx.request_repaint();
+    }
+
     pub(super) fn reset_book_preferences(&mut self, ctx: &eframe::egui::Context) {
         if let Some(path) = self.book_path.as_deref().and_then(work_key) {
             self.state.book_preferences.remove(&path);
         }
-        self.set_continuous_reading(self.state.continuous_reading, ctx);
-        self.restore_reading(None);
-        self.paged_scroll_position = None;
+        self.restore_reading_defaults(ctx);
         self.state.save();
-        ctx.request_repaint();
     }
 
     pub(super) fn remember_preferences(&mut self) {
@@ -244,7 +295,11 @@ impl App {
                 return;
             };
             let reading = self.reading_preferences();
-            if reading == self.state.reading_defaults() && self.spread_starts.is_empty() {
+            let image = (self.image != self.state.image).then_some(self.image);
+            if reading == self.state.reading_defaults()
+                && self.spread_starts.is_empty()
+                && image.is_none()
+            {
                 self.state.book_preferences.remove(&key);
             } else {
                 self.state.book_preferences.insert(
@@ -252,6 +307,7 @@ impl App {
                     BookPreferences {
                         reading,
                         starts: GroupStarts::capture(book, &self.spread_starts),
+                        image,
                     },
                 );
             }
@@ -262,6 +318,7 @@ impl App {
             self.state.cover_alone = Some(self.cover_alone);
             self.state.fit = Some(self.fit);
             self.state.trim_margins = self.trim_margins;
+            self.state.image = self.image;
         }
     }
 }
@@ -277,6 +334,7 @@ mod tests {
             let mut prefs = BookPreferences {
                 reading: state.reading_defaults(),
                 starts: GroupStarts::Pages(BTreeSet::from([2, 4])),
+                image: None,
             };
             prefs.reading.continuous = true;
             prefs.reading.trim = true;
@@ -297,6 +355,33 @@ mod tests {
         assert!(loaded.reading_for(&a.with_file_name("new")).is_none());
         let fresh = loaded.reading_defaults();
         assert!(!fresh.continuous && !fresh.rtl && fresh.fit == Fit::Width);
+    }
+
+    #[test]
+    fn legacy_records_inherit_image_defaults_and_overrides_stay_with_the_book() {
+        let (mut state, a, b) = sample();
+        state.image.resampling = Resampling::Bicubic;
+        state.image.auto_tone.gamma = Gamma::Darker;
+        let adjusted = ImageSettings {
+            resampling: Resampling::Lanczos3,
+            reduce_moire: true,
+            auto_tone: AutoTone {
+                brightness: true,
+                contrast: true,
+                gamma: Gamma::Lightest,
+            },
+        };
+        state.book_preferences.get_mut(&a).unwrap().image = Some(adjusted);
+        let mut loaded = State::from_text(&state.to_text());
+        assert_eq!(loaded.image, state.image);
+        assert_eq!(loaded.reading_for(&a).unwrap().image, Some(adjusted));
+        assert_eq!(loaded.reading_for(&b).unwrap().image, None);
+        loaded.forget_recycled_work(&b);
+        assert_eq!(loaded.reading_for(&a).unwrap().image, Some(adjusted));
+        loaded.forget_recycled_work(&a);
+        let saved = State::from_text(&loaded.to_text());
+        assert_eq!(saved.image, state.image);
+        assert!(saved.book_preferences.is_empty());
     }
 
     #[test]

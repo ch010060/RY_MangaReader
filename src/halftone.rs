@@ -177,6 +177,7 @@ mod tests {
             preview_only: false,
             original_size: None,
             uncropped_size: None,
+            trim: Default::default(),
         };
         let effects = PageEffects {
             trim_margins: false,
@@ -210,12 +211,14 @@ mod tests {
             preview_only: false,
             original_size: None,
             uncropped_size: None,
+            trim: Default::default(),
         };
         let effects = PageEffects {
             trim_margins: true,
             tone: AutoTone {
                 brightness: true,
                 contrast: true,
+                gamma: crate::image_display::Gamma::Lighter,
             },
             reduce_moire: true,
         };

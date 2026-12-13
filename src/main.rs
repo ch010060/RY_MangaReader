@@ -29,6 +29,7 @@ mod icons;
 mod image_display;
 mod jpeg_thumb;
 mod jpeg_xl;
+mod jump_history;
 mod page_jump;
 mod page_overview;
 mod page_scrub;
@@ -48,7 +49,7 @@ mod work_completion;
 mod work_gate;
 mod zip_reader;
 
-use image_display::{AutoTone, Resampler, Resampling, ResizeRequest, Rotation};
+use image_display::{AutoTone, Gamma, Resampler, Resampling, ResizeRequest, Rotation};
 
 use file_info::{FileInfo, Overlay};
 use work_completion::{
@@ -335,6 +336,7 @@ struct DecodedPage {
     preview_only: bool,
     /// Original file dimensions for spread pairing and the info overlay.
     uncropped_size: Option<egui::Vec2>,
+    trim: reader_tools::Trim,
     /// 尺寸超過貼圖上限時，仍以縮小前的尺寸計算固定倍率。
     original_size: Option<egui::Vec2>,
 }
@@ -357,6 +359,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
             },
             preview_only: false,
             uncropped_size: None,
+            trim: Default::default(),
             original_size: None,
         });
     }
@@ -375,6 +378,7 @@ fn decode_page(bytes: &[u8]) -> Result<DecodedPage, String> {
         },
         preview_only,
         uncropped_size: None,
+        trim: Default::default(),
         original_size,
     })
 }
@@ -512,6 +516,7 @@ struct PageImage {
     preview_only: bool,
     original_size: Option<egui::Vec2>,
     uncropped_size: Option<egui::Vec2>,
+    trim: reader_tools::Trim,
     duration: Duration,
     /// 所有畫格的貼圖約佔多少記憶體（寬 × 高 × 4）
     bytes: usize,
@@ -778,6 +783,7 @@ fn load_wanted_page(
                 file_info: FileInfo::default(),
                 preview_only: false,
                 uncropped_size: None,
+                trim: Default::default(),
                 original_size: None,
             }),
         );
@@ -3117,14 +3123,14 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "頁面總覽") => "页面总览",
         (Language::English, "頁面總覽") => "Page overview",
         (Language::Japanese, "頁面總覽") => "ページ一覧",
-        (Language::SimplifiedChinese, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
-            "方向键选页　Enter 跳转　Tab / Esc 返回"
+        (Language::SimplifiedChinese, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回") => {
+            "方向键选页　Space 预览　Enter 跳转　Tab / Esc 返回"
         }
-        (Language::English, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
-            "Arrows to select    Enter to jump    Tab / Esc to return"
+        (Language::English, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回") => {
+            "Arrows select    Space previews    Enter jumps    Tab / Esc returns"
         }
-        (Language::Japanese, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
-            "矢印で選択　Enter で移動　Tab / Esc で戻る"
+        (Language::Japanese, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回") => {
+            "矢印で選択　Space でプレビュー　Enter で移動　Tab / Esc で戻る"
         }
         (Language::SimplifiedChinese, "從此頁重新配對") => "从此页重新配对",
         (Language::English, "從此頁重新配對") => "Group from this page",
@@ -3401,6 +3407,9 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
         (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
         (Language::Japanese, "縮圖工作執行緒") => "サムネイルのスレッド数",
+        (Language::SimplifiedChinese, "Gamma（1.00 為原始值）") => "Gamma（1.00 为原始值）",
+        (Language::English, "Gamma（1.00 為原始值）") => "Gamma (1.00 = neutral)",
+        (Language::Japanese, "Gamma（1.00 為原始值）") => "ガンマ（1.00 で補正なし）",
         (Language::SimplifiedChinese, "抑制漫畫摩爾紋") => "抑制漫画摩尔纹",
         (Language::English, "抑制漫畫摩爾紋") => "Reduce manga moiré",
         (Language::Japanese, "抑制漫畫摩爾紋") => "漫画のモアレを軽減",
@@ -4038,10 +4047,8 @@ struct State {
     sort_asc: Option<bool>,
     show_sidebar: Option<bool>,
     show_file_info: Option<bool>,
-    resampling: Resampling,
+    image: reading_preferences::ImageSettings,
     prefetch_pages: Option<usize>,
-    auto_tone: AutoTone,
-    reduce_moire: bool,
     thumbnail_mode: ThumbnailMode,
     thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
@@ -4186,10 +4193,13 @@ impl State {
                     "prefetch_pages" => {
                         st.prefetch_pages = v.parse().ok().filter(|n| PREFETCH_OPTIONS.contains(n))
                     }
-                    "resampling" => st.resampling = Resampling::parse(v),
-                    "auto_brightness" => st.auto_tone.brightness = v.parse().unwrap_or_default(),
-                    "reduce_moire" => st.reduce_moire = v == "true",
-                    "auto_contrast" => st.auto_tone.contrast = v.parse().unwrap_or_default(),
+                    "resampling" => st.image.resampling = Resampling::parse(v),
+                    "auto_brightness" => {
+                        st.image.auto_tone.brightness = v.parse().unwrap_or_default()
+                    }
+                    "reduce_moire" => st.image.reduce_moire = v == "true",
+                    "gamma" => st.image.auto_tone.gamma = Gamma::parse(v),
+                    "auto_contrast" => st.image.auto_tone.contrast = v.parse().unwrap_or_default(),
                     "rtl" => st.rtl = v.parse().ok(),
                     "mouse_left_button_next" => {
                         st.mouse_left_button_next = v.parse().unwrap_or_default()
@@ -4281,13 +4291,14 @@ impl State {
         if let Some(v) = self.show_file_info {
             out.push_str(&format!("show_file_info\t{v}\n"));
         }
-        out.push_str(&format!("reduce_moire\t{}\n", self.reduce_moire));
+        out.push_str(&format!("reduce_moire\t{}\n", self.image.reduce_moire));
         out.push_str(&format!("prefetch_pages\t{}\n", self.prefetch_pages()));
         out.push_str(&format!(
-            "resampling\t{}\nauto_brightness\t{}\nauto_contrast\t{}\n",
-            self.resampling.as_str(),
-            self.auto_tone.brightness,
-            self.auto_tone.contrast
+            "resampling\t{}\nauto_brightness\t{}\nauto_contrast\t{}\ngamma\t{}\n",
+            self.image.resampling.as_str(),
+            self.image.auto_tone.brightness,
+            self.image.auto_tone.contrast,
+            self.image.auto_tone.gamma.label()
         ));
         if let Some(v) = self.rtl {
             out.push_str(&format!("rtl\t{v}\n"));
@@ -4457,17 +4468,17 @@ mod zoom_tests {
     #[test]
     fn image_display_preferences_survive_saving_and_loading() {
         let defaults = State::from_text("fit\twidth\n");
-        assert_eq!(defaults.resampling, Resampling::Linear);
-        assert_eq!(defaults.auto_tone, AutoTone::default());
-        assert!(!defaults.reduce_moire);
+        assert_eq!(defaults.image.resampling, Resampling::Linear);
+        assert_eq!(defaults.image.auto_tone, AutoTone::default());
+        assert!(!defaults.image.reduce_moire);
         let settings =
             State::from_text("resampling\tlanczos3\nreduce_moire\ttrue\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
         let reloaded = State::from_text(&settings.to_text());
-        assert_eq!(reloaded.resampling, Resampling::Lanczos3);
-        assert!(reloaded.reduce_moire);
-        assert!(reloaded.auto_tone.brightness && reloaded.auto_tone.contrast);
+        assert_eq!(reloaded.image.resampling, Resampling::Lanczos3);
+        assert!(reloaded.image.reduce_moire);
+        assert!(reloaded.image.auto_tone.brightness && reloaded.image.auto_tone.contrast);
         assert_eq!(
-            State::from_text("resampling\tunknown\n").resampling,
+            State::from_text("resampling\tunknown\n").image.resampling,
             Resampling::Linear
         );
     }
@@ -4785,6 +4796,7 @@ struct App {
     spread_layout: reader_layout::SpreadLayout,
     spread_starts: std::collections::BTreeSet<usize>,
     page_jump: Option<page_jump::PageJump>,
+    jump_history: jump_history::JumpHistory,
     page_overview: Option<page_overview::PageOverview>,
     page_scrub: page_scrub::PageScrub,
     reader_hud: file_info::ReaderHud,
@@ -4798,6 +4810,7 @@ struct App {
     fit: Fit,
     continuous_reading: bool,
     trim_margins: bool,
+    image: reading_preferences::ImageSettings,
     fullscreen: bool,
     #[cfg(windows)]
     windowed: Option<windows_fullscreen::Windowed>,
@@ -4861,7 +4874,7 @@ struct App {
     page_gen: Arc<AtomicU64>,
     page_work: Arc<Mutex<std::ops::Range<usize>>>,
     page_request_id: u64,
-    last_view: Vec<(usize, egui::TextureHandle, Option<egui::Vec2>)>,
+    last_view: Vec<PageFrame>,
     // 獨立影片播放器；不放進 Book，避免沿用圖片翻頁與動畫控制。
     video_player: Option<egui_video::Player>,
     audio_device: Option<egui_video::AudioDevice>,
@@ -5029,6 +5042,7 @@ impl App {
             spread_layout: Default::default(),
             spread_starts: Default::default(),
             page_jump: None,
+            jump_history: Default::default(),
             page_overview: None,
             page_scrub: Default::default(),
             reader_hud: Default::default(),
@@ -5040,6 +5054,7 @@ impl App {
             fit,
             continuous_reading: state.continuous_reading,
             trim_margins: state.trim_margins,
+            image: state.image,
             fullscreen: false,
             #[cfg(windows)]
             windowed: None,
@@ -5380,6 +5395,7 @@ impl App {
 
     fn close_book(&mut self) {
         self.save_aspects();
+        self.jump_history = Default::default();
         self.page_jump = None;
         self.page_overview = None;
         self.reading_round = ReadingRound::default();
@@ -5471,7 +5487,7 @@ impl App {
         if let (Some(Book::Folder { files }), Some(bp)) = (&self.book, &self.book_path) {
             if path.parent() == Some(bp.as_path()) {
                 if let Some(pos) = files.iter().position(|f| f == &path) {
-                    self.seek_page(pos);
+                    self.jump_to_page(pos);
                     return;
                 }
             }
@@ -5497,6 +5513,7 @@ impl App {
             let cur = files.get(self.page).cloned();
             if let Ok(new_files) = list_images(&dir, self.sort) {
                 if *files != new_files {
+                    self.jump_history = Default::default();
                     let source = self
                         .reading_round
                         .source
@@ -5755,6 +5772,7 @@ impl App {
             FileInfo::default()
         };
         self.book = Some(book);
+        self.jump_history = Default::default();
         self.book_path = Some(effective);
         self.prepare_spreads(source_stamp);
         self.page = page;
@@ -5899,8 +5917,8 @@ impl App {
     fn page_effects(&self) -> PageEffects {
         PageEffects {
             trim_margins: self.trim_margins,
-            tone: self.state.auto_tone,
-            reduce_moire: self.state.reduce_moire,
+            tone: self.image.auto_tone,
+            reduce_moire: self.image.reduce_moire,
         }
     }
 
@@ -5972,7 +5990,7 @@ impl App {
                     self.spread_layout.record(index, raw.x > raw.y);
                     self.continuous.record_size(index, dimensions);
                     let keep_source =
-                        self.state.resampling != Resampling::Linear && page.frames.len() == 1;
+                        self.image.resampling != Resampling::Linear && page.frames.len() == 1;
                     let mut resample_source = None;
                     let frames: Vec<(egui::TextureHandle, Duration)> = page
                         .frames
@@ -6009,6 +6027,7 @@ impl App {
                         preview_only: page.preview_only,
                         original_size: page.original_size,
                         uncropped_size: page.uncropped_size,
+                        trim: page.trim,
                         duration,
                         bytes,
                     })
@@ -6106,18 +6125,25 @@ impl App {
             let size = self
                 .rotation
                 .size(self.fit.page_size(texture.size_vec2(), image.original_size));
-            sources.push((texture.id(), &image.resample_source, size));
+            sources.push((texture.id(), &image.resample_source, (size, image.trim)));
         }
-        let content = spread_size(sources.iter().map(|s| s.2), self.cover_blank(pages));
+        if self.rtl {
+            sources.reverse();
+        }
+        let geometry =
+            reader_tools::page_geometry(self.fit, self.rotation, sources.iter().map(|s| s.2));
+        let content = spread_size(geometry.clone().map(|g| g.size), self.cover_blank(pages));
         let scale = self.fit.scale(viewport, content);
         sources
-            .into_iter()
-            .filter_map(|(id, source, size)| {
+            .iter()
+            .copied()
+            .zip(geometry)
+            .filter_map(|((id, source, _), page)| {
                 ResizeRequest::new(
                     id,
                     source.as_ref()?,
-                    self.rotation.size(size) * scale * pixels_per_point,
-                    self.state.resampling,
+                    self.rotation.size(page.texture_size) * scale * pixels_per_point,
+                    self.image.resampling,
                 )
             })
             .collect()
@@ -6356,7 +6382,7 @@ impl App {
         } else {
             self.page.saturating_sub(count)
         };
-        self.seek_page(page);
+        self.jump_to_page(page);
     }
 
     fn go_prev(&mut self, ctx: &egui::Context) {
@@ -6681,11 +6707,11 @@ impl App {
     }
 
     fn go_first(&mut self) {
-        self.seek_page(0);
+        self.jump_to_page(0);
     }
 
     fn go_last(&mut self) {
-        self.seek_page(self.book_len().saturating_sub(1));
+        self.jump_to_page(self.book_len().saturating_sub(1));
     }
 
     // ── 右側：縮圖瀏覽 ──
@@ -7614,6 +7640,13 @@ impl App {
     }
 }
 
+type PageFrame = (
+    usize,
+    egui::TextureHandle,
+    Option<egui::Vec2>,
+    reader_tools::Trim,
+);
+
 struct PagePaintOptions {
     scale: f32,
     cover_blank: bool,
@@ -7627,7 +7660,7 @@ struct PaintPage {
     index: usize,
     texture: egui::TextureId,
     original: egui::TextureId,
-    size: egui::Vec2,
+    geometry: reader_tools::PageGeometry,
 }
 
 const THUMB_GRID_SCROLL: &str = "thumbnail-grid";
@@ -7762,6 +7795,58 @@ mod reader_continuity_tests {
     }
 
     #[test]
+    fn fractional_spread_join_has_no_gap_or_shading() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut pages = [0, 1].map(|i| PaintPage {
+                index: i,
+                texture: egui::TextureId::User(i as u64),
+                original: egui::TextureId::User(i as u64),
+                geometry: reader_tools::PageGeometry::single(egui::vec2(201.0, 300.0)),
+            });
+            pages[0].geometry.texture_size = egui::vec2(204.0, 280.0);
+            pages[0].geometry.offset.y = 20.0;
+            let mut presented = Vec::new();
+            paint_pages(
+                &ctx.layer_painter(egui::LayerId::background()),
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(639.0, 400.0)),
+                &pages,
+                PagePaintOptions {
+                    scale: 0.875,
+                    cover_blank: false,
+                    first_page_right: false,
+                    magnifier: false,
+                    pointer: None,
+                    rotation: Rotation::default(),
+                },
+                &mut presented,
+            );
+            assert_eq!(presented, [0, 1]);
+        });
+        let bounds: Vec<_> = output
+            .shapes
+            .iter()
+            .map(|s| {
+                let egui::Shape::Mesh(mesh) = &s.shape else {
+                    panic!("unexpected decoration over page textures");
+                };
+                assert!(mesh
+                    .vertices
+                    .iter()
+                    .all(|v| v.color == egui::Color32::WHITE));
+                mesh.calc_bounds().intersect(s.clip_rect)
+            })
+            .collect();
+        let [padding, left, right] = bounds.as_slice() else {
+            panic!("expected a white margin and two pages")
+        };
+        assert_eq!(padding.bottom(), left.top());
+        assert_eq!(padding.right(), right.left());
+        assert_eq!(left.right(), right.left());
+        assert_eq!(left.bottom(), right.bottom());
+    }
+
+    #[test]
     fn paired_cover_leaves_its_empty_slot_to_the_reader_background() {
         for first_page_right in [false, true] {
             let ctx = egui::Context::default();
@@ -7776,7 +7861,7 @@ mod reader_continuity_tests {
                             index: 0,
                             texture,
                             original: texture,
-                            size: egui::vec2(200.0, 300.0),
+                            geometry: reader_tools::PageGeometry::single(egui::vec2(200.0, 300.0)),
                         }],
                         PagePaintOptions {
                             scale: 1.0,
@@ -7824,49 +7909,61 @@ fn paint_pages(
         pointer,
         rotation,
     } = options;
-    let content_w: f32 = pages.iter().map(|page| page.size.x * s).sum();
+    let content_w: f32 = pages.iter().map(|page| page.geometry.size.x * s).sum();
     let blank_w = if cover_blank {
-        pages.first().map(|page| page.size.x * s).unwrap_or(0.0)
+        pages
+            .first()
+            .map(|page| page.geometry.size.x * s)
+            .unwrap_or(0.0)
     } else {
         0.0
     };
     let total_w = content_w + blank_w;
     let mut x = area.center().x - total_w / 2.0;
-    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-
     // The unused half of the spread shows the same background as the rest of the reader.
     if cover_blank && first_page_right {
         x += blank_w;
     }
 
-    let mut prev_rect: Option<egui::Rect> = None;
     for page in pages {
-        let sz = page.size * s;
+        let sz = page.geometry.size * s;
         let y = area.center().y - sz.y / 2.0;
-        let rect = egui::Rect::from_min_size(egui::pos2(x, y), sz);
-        rotation.paint(painter, page.texture, rect, uv);
-        if rect.intersect(painter.clip_rect()).is_positive() {
-            presented.push(page.index);
-        }
-        if let Some(left_rect) = prev_rect {
-            // Subtle gutter crease along the seam of an actual two-page spread.
-            let seam_x = rect.left();
-            let seam_top = left_rect.top().max(rect.top());
-            let seam_bottom = left_rect.bottom().min(rect.bottom());
-            if seam_bottom > seam_top {
-                for (half_w, alpha) in [(6.0_f32, 16_u8), (3.0, 28), (1.0, 46)] {
-                    let strip = egui::Rect::from_min_max(
-                        egui::pos2(seam_x - half_w, seam_top),
-                        egui::pos2(seam_x + half_w, seam_bottom),
-                    );
-                    painter.rect_filled(strip, 0.0, egui::Color32::from_black_alpha(alpha));
-                }
+        let slot = egui::Rect::from_min_size(egui::pos2(x, y), sz);
+        let rect = egui::Rect::from_min_size(
+            slot.min + page.geometry.offset * s,
+            page.geometry.texture_size * s,
+        );
+        // Crop in UV space so adjacent meshes share the exact same edge.
+        // Separate scissor rectangles can round a half-pixel seam differently.
+        let image_rect = egui::Rect::from_min_max(
+            egui::pos2(slot.left(), rect.top()),
+            egui::pos2(slot.right(), rect.bottom()),
+        );
+        let u = -page.geometry.offset.x / page.geometry.texture_size.x;
+        let width = page.geometry.size.x / page.geometry.texture_size.x;
+        let uv = egui::Rect::from_min_size(egui::pos2(u, 0.0), egui::vec2(width, 1.0));
+        // Restore only the blank rows needed to line up the two halves. Never
+        // fill behind transparent artwork or draw over the join.
+        for (top, bottom) in [(slot.top(), rect.top()), (rect.bottom(), slot.bottom())] {
+            if bottom > top + 0.001 {
+                let strip = egui::Rect::from_min_max(
+                    egui::pos2(slot.left(), top),
+                    egui::pos2(slot.right(), bottom),
+                );
+                // A filled rect has feathered edges, which can expose the dark
+                // canvas where a fractional boundary touches the texture.
+                let mut mesh = egui::Mesh::default();
+                mesh.add_colored_rect(strip, egui::Color32::WHITE);
+                painter.add(mesh);
             }
         }
-        prev_rect = Some(rect);
+        rotation.paint(painter, page.texture, image_rect, uv);
+        if image_rect.intersect(painter.clip_rect()).is_positive() {
+            presented.push(page.index);
+        }
         if magnifier {
             if let Some(pos) =
-                pointer.filter(|p| rect.contains(*p) && painter.clip_rect().contains(*p))
+                pointer.filter(|p| image_rect.contains(*p) && painter.clip_rect().contains(*p))
             {
                 // Keep the lens above the adjacent page and inside the visible reader.
                 let bounds = painter.clip_rect().shrink(2.0);
@@ -7896,7 +7993,7 @@ fn paint_pages(
                 );
             }
         }
-        x += sz.x;
+        x = slot.right();
     }
 }
 
@@ -7950,8 +8047,7 @@ impl eframe::App for App {
         }
 
         let sort_before = self.sort;
-        let preferences_before = (self.reading_preferences(), self.sort);
-        let resampling_before = self.state.resampling;
+        let preferences_before = (self.reading_preferences(), self.image, self.sort);
         let browsing = self.book.is_none() && self.video_player.is_none() && self.loading.is_none();
         let continuous_before = self.continuous_reading && self.book.is_some();
 
@@ -8249,6 +8345,13 @@ impl eframe::App for App {
                 self.adjust_video_volume(-0.05);
             }
         } else if self.book.is_some() {
+            if can_jump_to_page
+                && !overlay_blocks_input
+                && !typing_in_text
+                && !self.page_scrub.is_dragging()
+            {
+                self.handle_jump_history(ctx);
+            }
             if !self.spread
                 || continuous_before
                 || overlay_blocks_input
@@ -8321,6 +8424,7 @@ impl eframe::App for App {
         // Keyboard navigation can switch books and restore different settings.
         // Prepare the destination once using its own layout and margins.
         let continuous_before = self.continuous_reading && self.book.is_some();
+        let resampling_before = self.image.resampling;
         let effects_before = self.page_effects();
         // ── 準備目前要顯示的頁面 ──
         let vis = self.visible_pages(ctx);
@@ -8413,7 +8517,7 @@ impl eframe::App for App {
                 Some(Slot::Ready(p)) => {
                     let looping = !matches!(self.playback, Playback::Forward | Playback::Reverse);
                     let (tex, next) = p.frame_at(self.animation_clock.elapsed(), looping);
-                    frames.push((*i, tex.clone(), p.original_size));
+                    frames.push((*i, tex.clone(), p.original_size, p.trim));
                     if let Some(d) = next {
                         repaint_in = Some(match repaint_in {
                             Some(x) if x < d => x,
@@ -8620,6 +8724,10 @@ impl eframe::App for App {
                             if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
                                 self.spread_layout.aspect_key = None;
                                 self.state.clear_reading_history();
+                                if self.book.is_some() {
+                                    self.restore_reading_defaults(ctx);
+                                }
+                                self.jump_history = Default::default();
                                 self.validated_read.clear();
                                 self.cancel_pending_finish();
                                 clear_tree_expansion_state(ctx, &self.tree_roots);
@@ -9340,10 +9448,12 @@ impl eframe::App for App {
             self.state.show_file_info = Some(show_file_info);
             self.state.save();
         }
-        let resampling = self.state.resampling;
+        let resampling = self.image.resampling;
         let effects_changed = self.page_effects() != effects_before;
         if resampling != resampling_before || effects_changed {
-            self.state.save();
+            // Keep the previous textures until the replacement is ready, including
+            // when switching directly between Bicubic and Lanczos3.
+            self.resampler.invalidate();
             if self.trim_margins != effects_before.trim_margins {
                 self.paged_scroll_position = None;
             }
@@ -9353,7 +9463,6 @@ impl eframe::App for App {
                 // Frames were selected before the menu handled this input.
                 // Keep the last committed view until the new effects are ready.
                 self.reset_decodes();
-                self.resampler.invalidate();
                 if !continuous {
                     pending = true;
                     frames.clone_from(&self.last_view);
@@ -9487,11 +9596,12 @@ impl eframe::App for App {
                     ctx.input(|input| reader_zoom_wheel(input, panel, overlay_blocks_input));
                 let rotation = self.rotation;
                 if wheel_zoom != 0.0 {
-                    let fixed_sizes = frames.iter().map(|(_, texture, original_size)| {
-                        rotation
-                            .size(Fit::Fixed(100).page_size(texture.size_vec2(), *original_size))
+                    let fixed_sizes = frames.iter().map(|(_, texture, original_size, trim)| {
+                        let size = Fit::Fixed(100).page_size(texture.size_vec2(), *original_size);
+                        (rotation.size(size), *trim)
                     });
-                    let content = spread_size(fixed_sizes, self.cover_blank(&vis));
+                    let geometry = reader_tools::page_geometry(self.fit, rotation, fixed_sizes);
+                    let content = spread_size(geometry.map(|g| g.size), self.cover_blank(&vis));
                     let current_scale = self.fit.scale(panel.size(), content);
                     self.fit = self.fit.step_fixed(current_scale, wheel_zoom > 0.0);
                 }
@@ -9516,19 +9626,23 @@ impl eframe::App for App {
                 }
                 let cover_blank = matches!(frames.as_slice(), [(0, ..)]) && self.cover_blank(&[0]);
                 let fit = self.fit;
-                let sizes = frames.iter().map(|(_, texture, original_size)| {
-                    rotation.size(fit.page_size(texture.size_vec2(), *original_size))
+                let sizes = frames.iter().map(|(_, texture, original_size, trim)| {
+                    (
+                        rotation.size(fit.page_size(texture.size_vec2(), *original_size)),
+                        *trim,
+                    )
                 });
-                let content = spread_size(sizes.clone(), cover_blank);
+                let geometry = reader_tools::page_geometry(fit, rotation, sizes);
+                let content = spread_size(geometry.clone().map(|g| g.size), cover_blank);
                 let scale = fit.scale(panel.size(), content);
                 let imgs: Vec<_> = frames
                     .iter()
-                    .zip(sizes)
-                    .map(|((page, original, _), size)| PaintPage {
+                    .zip(geometry)
+                    .map(|((page, original, ..), geometry)| PaintPage {
                         index: *page,
                         texture: self.resampler.texture(original.id()),
                         original: original.id(),
-                        size,
+                        geometry,
                     })
                     .collect();
 
@@ -9615,10 +9729,10 @@ impl eframe::App for App {
                 if show_file_info && !pending {
                     if let Some(book) = &self.book {
                         let pdf_name = self.book_path.as_deref().and_then(Path::file_name);
-                        for (side, (page, texture, original_size)) in frames
+                        for (side, (page, texture, original_size, _)) in frames
                             .iter()
-                            .filter(|(page, _, _)| presented.contains(page))
                             .enumerate()
+                            .filter(|(_, (page, ..))| presented.contains(page))
                         {
                             let right = side == 1;
                             let mut area = panel;
@@ -9644,7 +9758,7 @@ impl eframe::App for App {
                                 };
                                 let size = original_size.unwrap_or_else(|| texture.size_vec2());
                                 let shown_width =
-                                    fit.page_size(texture.size_vec2(), *original_size).x * scale;
+                                    rotation.size(imgs[side].geometry.texture_size).x * scale;
                                 Overlay {
                                     name: &name,
                                     page: Some((*page, book.len())),
@@ -9739,11 +9853,7 @@ impl eframe::App for App {
                 UiAction::Open(p) => self.open_entry(p),
                 UiAction::Browse(d) => self.browse_to(d),
                 UiAction::CloseBook => self.close_book(),
-                UiAction::GotoPage(i) => {
-                    if i < self.book_len() {
-                        self.seek_page(i);
-                    }
-                }
+                UiAction::GotoPage(i) => self.jump_to_page(i),
             }
             ctx.request_repaint();
         }
@@ -9780,7 +9890,7 @@ impl eframe::App for App {
             _ => {}
         }
         if let Some(p) = new_page {
-            self.seek_page(p);
+            self.jump_to_page(p);
             ctx.request_repaint();
         }
 
@@ -9813,7 +9923,7 @@ impl eframe::App for App {
             self.confirm_finish(ctx);
         }
 
-        let preferences_after = (self.reading_preferences(), self.sort);
+        let preferences_after = (self.reading_preferences(), self.image, self.sort);
         if preferences_after != preferences_before {
             self.spread_layout.cancel_turns();
             self.remember_preferences();

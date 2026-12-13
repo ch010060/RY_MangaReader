@@ -94,7 +94,9 @@ When a file is opened, the right side switches to the reading or video playback 
 | Left-click an image (continuous vertical scroll) | Click within the upper half of the reading area for the previous page, or the lower half for the next page. Right-click has no page-turn action. |
 | `←` `→` `↑` `↓` (thumbnail browsing) | Move the selection; the view scrolls automatically |
 | `Space` (thumbnail browsing) | Preview images, image folders, ZIP/CBZ, RAR/CBR, 7z/CB7 or PDF. Use ← / → to browse pages. Press Space or Esc to return to the same selection and scroll position. Previewing leaves reading progress and completion actions untouched. |
-| `Tab` (fullscreen reading) | Open the page overview at the current page. Select with arrows or Home / End, click or press Enter to jump, or cancel with Tab or Esc. |
+| `Tab` (fullscreen reading) | Open the page overview at the current page. Select with arrows or Home / End, press Space to preview, click a thumbnail or press Enter to jump, or cancel with Tab or Esc. |
+| `Space` (page overview) | Preview the selection and use the arrow keys to browse individual pages. Space or Esc returns to the overview, Tab returns to the original reading position, and Enter jumps to the previewed page. Previewing leaves reading progress and completion tracking unchanged. |
+| `Alt + ←` / `Alt + →` (use `Option` on macOS) | Go back or forward in jump history. Continuous mode also restores the position within the page. |
 | `Enter` (thumbnail browsing) | Open the selected file |
 | `Home` / `End` (thumbnail browsing) | Select the first / last item |
 | `Backspace` | While viewing an image, archive, or folder: close it and return to thumbnails. While browsing thumbnails: go to the parent folder and select the folder just left |
@@ -136,6 +138,9 @@ Video volume is retained when switching between videos and is remembered after r
 
 ### Other Reading Behavior
 
+- Jump history tracks page numbers, overview and sidebar selections, slider jumps, PageUp / PageDown, and Home / End. Ordinary turns and scrolling leave it unchanged. It keeps up to 64 locations and clears when you close or switch books or change the page order in a folder.
+- Spreads meet without a simulated spine. Fit window and fit width match the heights of the pages while preserving their proportions. With trimming enabled, the reader aligns the top and bottom margins and removes verified white padding along the join. Original size and fixed zoom retain each page's scale.
+- **View → Image adjustments → Gamma** adjusts midtones. Choose 0.90 to darken, 1.10 or 1.20 to lighten, or 1.00 to disable gamma correction. Preloaded and directly opened pages use the same brightness, contrast and gamma correction before moiré reduction and scaling.
 - **Settings → Resampling** offers Bilinear (default), Bicubic, and Lanczos3. Bicubic and Lanczos3 pre-scale static pages in the background at the current display size. Both filters use SIMD acceleration when available and fall back to the original implementation otherwise. Animations and targets over the texture size limit use bilinear filtering.
 - **View → Image adjustments → Reduce manga moiré** softens detected dense halftones on static grayscale artwork. Fine details may become lighter. The option is off by default, works with every scaling mode and is remembered. Preloaded and directly opened pages use the same steps. Margin trimming, brightness and contrast correction, and halftone processing run before scaling to the rotated layout. Source files stay unchanged.
 - In paged mode, the reader waits for the entire first page or spread to be ready. When jumping to a nonadjacent page, the previous view stays visible until the destination is ready. If a fast turn to an adjacent page outruns preloading, the reader keeps bilinear quality for that visit to avoid a second change in halftone patterns.
@@ -148,7 +153,7 @@ Video volume is retained when switching between videos and is remembered after r
 - When turning pages quickly in double-page mode, the reader remembers turns while it checks the pairing and prioritizes loading the spread you stop on. Jumping to a page or switching books cancels pending turns.
 - The reader checks page orientation in the background and saves a local index for recent books to speed up jumps and resume reading. Changes in file metadata or page order invalidate the index. Clearing reading history removes it.
 - **View → Image adjustments → Trim white margins** is off by default. It removes near-white borders from static pages while retaining a small margin. Animations and source files remain unchanged.
-- Choose defaults while browsing thumbnails. Changes made during reading are saved per book path, including paged or continuous mode, spreads, page order, cover, zoom and trimming. Images in one folder share settings. **View → Reading mode & layout → Reset reading settings for this book** restores defaults and clears manual grouping. Clearing reading history also removes per-book settings.
+- Choose defaults while browsing thumbnails. Each book remembers its reading mode, spread layout, page order, cover, zoom, trimming, resampling, moiré reduction, automatic brightness and contrast, and gamma. Images in one folder share settings. **View → Reading mode & layout → Reset reading settings for this book** restores defaults and clears manual grouping. Clearing reading history also removes per-book settings.
 - When the reader moves a completed book to the Recycle Bin or Trash, it removes its settings, grouping adjustments, orientation index and progress only after the OS confirms success. A failed move or a read mark preserves the settings and manual grouping.
 - Reading progress, the last browsed folder, double-page mode, cover display, spread order, mouse page buttons, zoom, and sorting preferences are saved.
 
