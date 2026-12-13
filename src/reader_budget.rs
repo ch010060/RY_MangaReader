@@ -16,6 +16,7 @@ struct Budget {
     large: usize,
     seven: usize,
     cache: usize,
+    recent: usize,
 }
 
 impl Budget {
@@ -41,6 +42,10 @@ impl Budget {
             large,
             seven,
             cache,
+            // Leave the last GiB untouched. This is a sublimit of the page
+            // cache, not a separate allocation on top of it.
+            recent: ((available.saturating_sub(1024) / 16) * MIB)
+                .min(crate::MAX_CACHE_BYTES * 2 / 5),
         }
     }
 }
@@ -83,6 +88,10 @@ pub(super) fn seven_workers(small_blocks: bool) -> usize {
 
 pub(super) fn cache_bytes() -> usize {
     current().cache
+}
+
+pub(super) fn recent_page_bytes() -> usize {
+    current().recent
 }
 
 #[cfg(windows)]
@@ -142,6 +151,17 @@ mod tests {
             let b = Budget::new(cpus, 16384, free);
             assert_eq!((b.pages, b.large, b.seven), expected);
         }
+    }
+
+    #[test]
+    fn recent_pages_use_only_spare_memory() {
+        assert_eq!(Budget::new(8, 0, 4096).recent, 0);
+        assert_eq!(Budget::new(8, 8192, 1024).recent, 0);
+        assert_eq!(Budget::new(8, 8192, 2048).recent, 64 * MIB);
+        assert_eq!(
+            Budget::new(8, 65536, 32768).recent,
+            crate::MAX_CACHE_BYTES * 2 / 5
+        );
     }
 
     #[test]
