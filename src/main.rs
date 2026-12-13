@@ -4913,6 +4913,7 @@ impl App {
         }
         self.spread_layout.cancel_turns();
         self.continuous_reading = continuous;
+        self.prefetch_back = false;
         self.recent_pages = Default::default();
         self.resampler.clear();
         self.last_view.clear();
@@ -5953,6 +5954,7 @@ impl App {
 
     fn reset_decodes(&mut self) {
         self.recent_pages = Default::default();
+        self.continuous.clear_recent();
         self.cache.clear();
         self.page_gen.fetch_add(1, SeqCst); // 讓背景還在解的舊頁面作廢
         self.page_scrub.reset();
@@ -6109,6 +6111,37 @@ impl App {
                 _ => 0,
             })
             .sum()
+    }
+
+    fn retain_page_cache(&mut self, visible: &[usize], keep: &std::ops::Range<usize>) -> usize {
+        // Recent views borrow unused capacity without consuming the
+        // active window's 60% preload threshold or adding decode jobs.
+        let active_bytes = self
+            .cache
+            .iter()
+            .filter_map(|(k, slot)| match slot {
+                Slot::Ready(img) if keep.contains(k) => Some(img.bytes),
+                _ => None,
+            })
+            .sum::<usize>();
+        let spare = MAX_CACHE_BYTES
+            .saturating_sub(active_bytes)
+            .min(reader_budget::recent_page_bytes());
+        self.recent_pages
+            .trim(visible, spare, |page| match self.cache.get(&page) {
+                Some(Slot::Ready(image)) => {
+                    Some(if keep.contains(&page) { 0 } else { image.bytes })
+                }
+                _ => None,
+            });
+        self.cache
+            .retain(|k, _| keep.contains(k) || self.recent_pages.contains(*k));
+        active_bytes
+    }
+
+    fn cacheable_page(&self, page: usize) -> bool {
+        matches!(self.cache.get(&page), Some(Slot::Ready(img))
+            if img.frames.len() == 1 && !img.preview_only)
     }
 
     /// Page order is independent of whether the reader paints right to left.
@@ -8509,28 +8542,7 @@ impl eframe::App for App {
                 } else {
                     window.clone()
                 };
-                // Recent views borrow unused capacity without consuming the
-                // active window's 60% preload threshold or adding decode jobs.
-                let active_bytes = self
-                    .cache
-                    .iter()
-                    .filter_map(|(k, slot)| match slot {
-                        Slot::Ready(img) if keep.contains(k) => Some(img.bytes),
-                        _ => None,
-                    })
-                    .sum::<usize>();
-                let spare = MAX_CACHE_BYTES
-                    .saturating_sub(active_bytes)
-                    .min(reader_budget::recent_page_bytes());
-                self.recent_pages
-                    .trim(&vis, spare, |page| match self.cache.get(&page) {
-                        Some(Slot::Ready(image)) => {
-                            Some(if keep.contains(&page) { 0 } else { image.bytes })
-                        }
-                        _ => None,
-                    });
-                self.cache
-                    .retain(|k, _| keep.contains(k) || self.recent_pages.contains(*k));
+                let active_bytes = self.retain_page_cache(&vis, &keep);
                 if !waiting && active_bytes < MAX_CACHE_BYTES / 5 * 3 {
                     let len = self.book_len();
                     // Keep only a small number in flight, even for a long window.
@@ -9912,13 +9924,12 @@ impl eframe::App for App {
             // The previous view may be drawn while the new pages are still loading.
             presented.clear();
         }
-        if !continuous
-            && !vis.is_empty()
-            && vis.iter().all(|page| {
-                presented.contains(page)
-                    && matches!(self.cache.get(page), Some(Slot::Ready(img))
-                    if img.frames.len() == 1 && !img.preview_only)
-            })
+        if continuous {
+            self.continuous.remember_presented(&presented);
+        } else if !vis.is_empty()
+            && vis
+                .iter()
+                .all(|page| presented.contains(page) && self.cacheable_page(*page))
         {
             self.recent_pages.record(&vis);
         }
