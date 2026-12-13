@@ -251,7 +251,8 @@ impl App {
                 .continuous
                 .layout
                 .visible(viewport.min.y, viewport.max.y);
-            let load_range = visible.start.saturating_sub(1)..(visible.end + 2).min(count);
+            let load_range = visible.start.saturating_sub(1)
+                ..(visible.end + self.state.prefetch_pages()).min(count);
             *self.page_work.lock().unwrap() = load_range.clone();
             self.cache.retain(|page, _| load_range.contains(page));
             // Queue the tracked page first, then the other visible pages, then neighbors.
@@ -372,7 +373,34 @@ impl App {
                 Some((page, texture.clone(), image.original_size))
             })
             .collect();
-        self.resampler.prepare(ctx, resampling, &frames);
+        if resampling != super::Resampling::Linear {
+            let dpi = ctx.pixels_per_point();
+            let request = |page: usize| {
+                let Slot::Ready(image) = self.cache.get(&page)? else {
+                    return None;
+                };
+                let source = image.resample_source.as_ref()?;
+                let texture = &image.frames[0].0;
+                let size = self
+                    .rotation
+                    .size(image.original_size.unwrap_or_else(|| texture.size_vec2()));
+                let bounds = self.continuous.layout.page_bounds(page);
+                let scale = (region.width() / size.x).min((bounds.end - bounds.start) / size.y);
+                super::ResizeRequest::new(
+                    texture.id(),
+                    source,
+                    self.rotation.size(size) * scale * dpi,
+                    resampling,
+                )
+            };
+            let range = self.page_work.lock().unwrap().clone();
+            let current = visible.clone().filter_map(request).collect();
+            let neighbors = (visible.end..range.end)
+                .chain(range.start..visible.start)
+                .filter_map(request)
+                .collect();
+            self.resampler.prepare_continuous(ctx, current, neighbors);
+        }
         let mut frames = frames.into_iter().peekable();
         let mut nav = None;
         for page in visible {
@@ -412,12 +440,7 @@ impl App {
             let Some(Slot::Ready(image)) = self.cache.get(&page) else {
                 continue;
             };
-            let texture_id = if let Some(source) = image.resample_source.as_ref() {
-                let target = self.rotation.size(size) * scale * ctx.pixels_per_point();
-                self.resampler.texture(&texture, source, target, resampling)
-            } else {
-                texture.id()
-            };
+            let texture_id = self.resampler.texture(texture.id());
             paint_pages(
                 ui.painter(),
                 tile,

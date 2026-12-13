@@ -24,6 +24,7 @@ mod continuous_layout;
 mod continuous_reader;
 mod continuous_toc;
 mod file_info;
+mod halftone;
 mod icons;
 mod image_display;
 mod jpeg_thumb;
@@ -46,7 +47,7 @@ mod work_completion;
 mod work_gate;
 mod zip_reader;
 
-use image_display::{AutoTone, Resampler, Resampling, Rotation};
+use image_display::{AutoTone, Resampler, Resampling, ResizeRequest, Rotation};
 
 use file_info::{FileInfo, Overlay};
 use work_completion::{
@@ -63,8 +64,8 @@ const ARCHIVE_EXTS: &[&str] = &["zip", "cbz", "rar", "cbr", "7z", "cb7"];
 const PDF_MAX_PAGES: usize = 20_000;
 /// 超過這個邊長的圖片會先縮小再上傳到 GPU（避免超出貼圖上限）
 const MAX_TEXTURE_SIDE: u32 = 4096;
-/// 目前頁面前後各保留幾頁的貼圖快取
-const CACHE_RADIUS: usize = reader_budget::MAX_PAGE_WORKERS;
+/// 往後預讀的頁數，雙頁模式會補齊最後一組。
+const PREFETCH_OPTIONS: [usize; 6] = [1, 2, 3, 5, 8, 10];
 /// 頁面貼圖的記憶體預算（位元組）。超過時從離目前頁面最遠的開始丟，避免一堆大圖 / 大型動畫把記憶體吃光
 const MAX_CACHE_BYTES: usize = 768 << 20;
 /// 依此限制背景預載量，畫面上看得到的縮圖仍全部排入佇列。
@@ -640,8 +641,32 @@ struct PageJob {
     index: usize,
     request: u64,
     source: PageSource,
-    tone: AutoTone,
+    effects: PageEffects,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageEffects {
     trim_margins: bool,
+    tone: AutoTone,
+    reduce_moire: bool,
+}
+
+impl PageEffects {
+    fn apply(self, page: &mut DecodedPage, wanted: &dyn Fn() -> bool) -> bool {
+        if self.trim_margins {
+            reader_tools::trim_white_margins(page);
+        }
+        if !wanted() {
+            return false;
+        }
+        self.tone.apply(&mut page.frames);
+        if self.reduce_moire {
+            if let [(image, _)] = page.frames.as_mut_slice() {
+                return halftone::reduce_moire(image, wanted);
+            }
+        }
+        wanted()
+    }
 }
 
 struct PageResult {
@@ -778,18 +803,18 @@ fn load_wanted_page(
     }))
 }
 
-fn paged_work(first: usize, last: usize, waiting: bool, workers: usize) -> std::ops::Range<usize> {
+fn paged_work(first: usize, last: usize, waiting: bool, ahead: usize) -> std::ops::Range<usize> {
     if waiting {
         first..last + 1
     } else {
-        first.saturating_sub(1)..last + workers.max(3)
+        first.saturating_sub(1)..last + 1 + ahead
     }
 }
 
 #[test]
 fn busy_spreads_skip_queued_neighbors_then_reenable_prefetch() {
-    assert_eq!(paged_work(39, 40, false, 6), 38..46);
-    assert_eq!(paged_work(39, 40, true, 6), 39..41);
+    assert_eq!(paged_work(39, 40, false, 5), 38..46);
+    assert_eq!(paged_work(39, 40, true, 5), 39..41);
     assert_eq!(paged_work(39, 40, false, 2), 38..43);
     assert_eq!(paged_work(0, 0, false, 2), 0..3);
 }
@@ -834,14 +859,11 @@ fn spawn_page_workers(
                 .and_then(|_slot| {
                     load_wanted_page(job.source, &decoders, job.foreground, &wanted)
                         .filter(|_| wanted())
-                        .map(|result| {
-                            result.map(|mut page| {
-                                if job.trim_margins {
-                                    reader_tools::trim_white_margins(&mut page);
-                                }
-                                job.tone.apply(&mut page.frames);
-                                page
-                            })
+                        .and_then(|result| match result {
+                            Ok(mut page) => {
+                                job.effects.apply(&mut page, &wanted).then_some(Ok(page))
+                            }
+                            Err(e) => Some(Err(e)),
                         })
                 });
             let sent = res_tx.send(PageResult {
@@ -3315,6 +3337,12 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "縮圖工作執行緒") => "缩略图工作线程",
         (Language::English, "縮圖工作執行緒") => "Thumbnail Workers",
         (Language::Japanese, "縮圖工作執行緒") => "サムネイルの処理スレッド数",
+        (Language::SimplifiedChinese, "抑制漫畫摩爾紋") => "抑制漫画摩尔纹",
+        (Language::English, "抑制漫畫摩爾紋") => "Reduce manga moiré",
+        (Language::Japanese, "抑制漫畫摩爾紋") => "漫画のモアレを軽減",
+        (Language::SimplifiedChinese, "預讀頁數") => "预读页数",
+        (Language::English, "預讀頁數") => "Pages to preload",
+        (Language::Japanese, "預讀頁數") => "先読みページ数",
         (Language::SimplifiedChinese, "縮放演算法") => "缩放算法",
         (Language::English, "縮放演算法") => "Resampling",
         (Language::Japanese, "縮放演算法") => "拡大縮小フィルター",
@@ -3947,7 +3975,9 @@ struct State {
     show_sidebar: Option<bool>,
     show_file_info: Option<bool>,
     resampling: Resampling,
+    prefetch_pages: Option<usize>,
     auto_tone: AutoTone,
+    reduce_moire: bool,
     thumbnail_mode: ThumbnailMode,
     thumbnail_workers: Option<usize>,
     tree_height: Option<f32>,
@@ -4016,6 +4046,10 @@ fn write_state_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 }
 
 impl State {
+    fn prefetch_pages(&self) -> usize {
+        self.prefetch_pages.unwrap_or(5)
+    }
+
     fn shows_file_info(&self) -> bool {
         self.show_file_info.unwrap_or(true)
     }
@@ -4085,8 +4119,12 @@ impl State {
                     }
                     "spread" => st.spread = v.parse().ok(),
                     "show_file_info" => st.show_file_info = v.parse().ok(),
+                    "prefetch_pages" => {
+                        st.prefetch_pages = v.parse().ok().filter(|n| PREFETCH_OPTIONS.contains(n))
+                    }
                     "resampling" => st.resampling = Resampling::parse(v),
                     "auto_brightness" => st.auto_tone.brightness = v.parse().unwrap_or_default(),
+                    "reduce_moire" => st.reduce_moire = v == "true",
                     "auto_contrast" => st.auto_tone.contrast = v.parse().unwrap_or_default(),
                     "rtl" => st.rtl = v.parse().ok(),
                     "mouse_left_button_next" => {
@@ -4179,6 +4217,8 @@ impl State {
         if let Some(v) = self.show_file_info {
             out.push_str(&format!("show_file_info\t{v}\n"));
         }
+        out.push_str(&format!("reduce_moire\t{}\n", self.reduce_moire));
+        out.push_str(&format!("prefetch_pages\t{}\n", self.prefetch_pages()));
         out.push_str(&format!(
             "resampling\t{}\nauto_brightness\t{}\nauto_contrast\t{}\n",
             self.resampling.as_str(),
@@ -4327,14 +4367,32 @@ mod zoom_tests {
     use super::*;
 
     #[test]
+    fn prefetch_window_defaults_to_five_and_round_trips_only_menu_values() {
+        for text in [
+            "",
+            "prefetch_pages\t0",
+            "prefetch_pages\t9999999",
+            "prefetch_pages\t-1",
+        ] {
+            assert_eq!(State::from_text(text).prefetch_pages(), 5);
+        }
+        for n in PREFETCH_OPTIONS {
+            let state = State::from_text(&format!("prefetch_pages\t{n}"));
+            assert_eq!(State::from_text(&state.to_text()).prefetch_pages(), n);
+        }
+    }
+
+    #[test]
     fn image_display_preferences_survive_saving_and_loading() {
         let defaults = State::from_text("fit\twidth\n");
         assert_eq!(defaults.resampling, Resampling::Linear);
         assert_eq!(defaults.auto_tone, AutoTone::default());
+        assert!(!defaults.reduce_moire);
         let settings =
-            State::from_text("resampling\tlanczos3\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
+            State::from_text("resampling\tlanczos3\nreduce_moire\ttrue\nauto_brightness\ttrue\nauto_contrast\ttrue\n");
         let reloaded = State::from_text(&settings.to_text());
         assert_eq!(reloaded.resampling, Resampling::Lanczos3);
+        assert!(reloaded.reduce_moire);
         assert!(reloaded.auto_tone.brightness && reloaded.auto_tone.contrast);
         assert_eq!(
             State::from_text("resampling\tunknown\n").resampling,
@@ -4684,6 +4742,7 @@ impl App {
         }
         self.spread_layout.cancel_turns();
         self.continuous_reading = continuous;
+        self.resampler.clear();
         self.last_view.clear();
         if continuous {
             self.continuous.seek_to(self.page);
@@ -5698,7 +5757,20 @@ impl App {
 
     // ── 閱讀 ──
 
+    fn page_effects(&self) -> PageEffects {
+        PageEffects {
+            trim_margins: self.trim_margins,
+            tone: self.state.auto_tone,
+            reduce_moire: self.state.reduce_moire,
+        }
+    }
+
     fn reset_pages(&mut self) {
+        self.resampler.clear();
+        self.reset_decodes();
+    }
+
+    fn reset_decodes(&mut self) {
         self.cache.clear();
         self.page_gen.fetch_add(1, SeqCst); // 讓背景還在解的舊頁面作廢
         self.page_scrub.reset();
@@ -5831,8 +5903,7 @@ impl App {
                         index: i,
                         request,
                         source,
-                        tone: self.state.auto_tone,
-                        trim_margins: self.trim_margins,
+                        effects: self.page_effects(),
                     };
                     if self.page_tx.send(job).is_ok() {
                         Slot::Pending(request)
@@ -5871,6 +5942,83 @@ impl App {
             .pages(requested, len, self.cover_alone, &self.spread_starts)
     }
 
+    fn cover_blank(&self, pages: &[usize]) -> bool {
+        self.spread
+            && self.cover_alone
+            && pages == [0]
+            && self.spread_layout.has_cover()
+            && !self.spread_layout.is_wide(0)
+    }
+
+    // Use the group's own geometry, including the empty slot beside a cover.
+    // Never size one half against the viewport while its partner is decoding.
+    fn resize_group(
+        &self,
+        pages: &[usize],
+        viewport: egui::Vec2,
+        pixels_per_point: f32,
+    ) -> Vec<ResizeRequest> {
+        let mut sources = Vec::with_capacity(pages.len());
+        for page in pages {
+            let Some(Slot::Ready(image)) = self.cache.get(page) else {
+                return Vec::new();
+            };
+            let texture = &image.frames[0].0;
+            let size = self
+                .rotation
+                .size(self.fit.page_size(texture.size_vec2(), image.original_size));
+            sources.push((texture.id(), &image.resample_source, size));
+        }
+        let content = spread_size(sources.iter().map(|s| s.2), self.cover_blank(pages));
+        let scale = self.fit.scale(viewport, content);
+        sources
+            .into_iter()
+            .filter_map(|(id, source, size)| {
+                ResizeRequest::new(
+                    id,
+                    source.as_ref()?,
+                    self.rotation.size(size) * scale * pixels_per_point,
+                    self.state.resampling,
+                )
+            })
+            .collect()
+    }
+
+    fn resize_neighbors(
+        &self,
+        first: usize,
+        last: usize,
+        viewport: egui::Vec2,
+        pixels_per_point: f32,
+    ) -> Vec<Vec<ResizeRequest>> {
+        let window = self.page_work.lock().unwrap().clone();
+        let len = self.book_len();
+        let group = |page| {
+            if self.spread {
+                self.spread_layout
+                    .pages(page, len, self.cover_alone, &self.spread_starts)
+            } else {
+                vec![page]
+            }
+        };
+        let mut neighbors = Vec::new();
+        let mut next = last + 1;
+        while next < window.end.min(len) {
+            let pages = group(next);
+            if pages[0] != next {
+                break;
+            }
+            neighbors.push(self.resize_group(&pages, viewport, pixels_per_point));
+            next += pages.len();
+        }
+        if first > 0 {
+            let prev = group(first - 1);
+            let at = neighbors.len().min(1);
+            neighbors.insert(at, self.resize_group(&prev, viewport, pixels_per_point));
+        }
+        neighbors
+    }
+
     fn resolve_pages(&mut self, ctx: &egui::Context) -> Vec<usize> {
         if self.spread && !self.continuous_reading {
             if let Some(book) = &self.book {
@@ -5903,12 +6051,17 @@ impl App {
                 // Limit pending work to the new spread until its pixels are
                 // ready. Workers can then skip superseded jobs in the FIFO.
                 let waiting = self.awaiting_visible_pages(&pages);
-                // Avoid a deep speculative queue for animations and large textures.
-                let large = pages.iter().any(|i| {
-                    matches!(self.cache.get(i), Some(Slot::Ready(p)) if p.bytes >= 32 << 20 || p.frames.len() > 1)
-                });
-                let workers = reader_budget::decode_workers(large);
-                *self.page_work.lock().unwrap() = paged_work(first, last, waiting, workers);
+                let ahead = self.state.prefetch_pages();
+                let mut range = paged_work(first, last, waiting, ahead);
+                if self.spread && !waiting {
+                    range = self.spread_layout.complete_window(
+                        range,
+                        self.book_len(),
+                        self.cover_alone,
+                        &self.spread_starts,
+                    );
+                }
+                *self.page_work.lock().unwrap() = range;
             }
             for &page in &pages {
                 self.request_page(page, true);
@@ -7505,6 +7658,18 @@ mod reader_continuity_tests {
     }
 }
 
+fn spread_size(sizes: impl Iterator<Item = egui::Vec2>, cover_blank: bool) -> egui::Vec2 {
+    let mut size = egui::Vec2::ZERO;
+    for page in sizes {
+        size.x += page.x;
+        size.y = size.y.max(page.y);
+    }
+    if cover_blank {
+        size.x *= 2.0;
+    }
+    size
+}
+
 fn paint_pages(
     painter: &egui::Painter,
     area: egui::Rect,
@@ -7648,7 +7813,6 @@ impl eframe::App for App {
         let sort_before = self.sort;
         let preferences_before = (self.reading_preferences(), self.sort);
         let resampling_before = self.state.resampling;
-        let tone_before = self.state.auto_tone;
         let browsing = self.book.is_none() && self.video_player.is_none() && self.loading.is_none();
         let continuous_before = self.continuous_reading && self.book.is_some();
 
@@ -8017,28 +8181,48 @@ impl eframe::App for App {
         // Keyboard navigation can switch books and restore different settings.
         // Prepare the destination once using its own layout and margins.
         let continuous_before = self.continuous_reading && self.book.is_some();
-        let trim_before = self.trim_margins;
+        let effects_before = self.page_effects();
         // ── 準備目前要顯示的頁面 ──
         let vis = self.visible_pages(ctx);
-        // 依工作執行緒預算預讀後面 2 至 5 頁與前面 1 頁（背景解碼），翻頁時就不用等。
+        // 預讀視窗決定範圍，解碼預算獨立限制同時執行的工作數。
         // 快取用量已經偏高（超過預算的 60%）時不預先讀取，避免「剛丟掉又重新解碼」來回打轉。
         if !continuous_before {
             if let (Some(&first), Some(&last)) = (vis.first(), vis.last()) {
-                if !self.awaiting_visible_pages(&vis)
-                    && self.cache_bytes() < MAX_CACHE_BYTES / 5 * 3
-                {
+                let window = self.page_work.lock().unwrap().clone();
+                let waiting = self.awaiting_visible_pages(&vis);
+                // While foreground work narrows the job range, retain nearby
+                // decoded images for a quick return. Drop stale entries before
+                // counting bytes and pending slots in the new window.
+                let keep = if waiting {
+                    first.saturating_sub(2)..last + self.state.prefetch_pages() + 2
+                } else {
+                    window.clone()
+                };
+                self.cache.retain(|k, _| keep.contains(k));
+                if !waiting && self.cache_bytes() < MAX_CACHE_BYTES / 5 * 3 {
                     let len = self.book_len();
-                    let end = self.page_work.lock().unwrap().end.min(len);
-                    for i in (last + 1)..end {
-                        self.request_page(i, false);
-                    }
-                    if first > 0 {
-                        self.request_page(first - 1, false);
+                    // Keep only a small number in flight, even for a long window.
+                    let large = vis.iter().any(|i| {
+                        matches!(self.cache.get(i), Some(Slot::Ready(p)) if p.bytes >= 32 << 20 || p.frames.len() > 1)
+                    });
+                    let mut slots = reader_budget::decode_workers(large).saturating_sub(
+                        self.cache
+                            .values()
+                            .filter(|s| matches!(s, Slot::Pending(_)))
+                            .count(),
+                    );
+                    for i in (last + 1..window.end.min(len)).chain((window.start..first).rev()) {
+                        if slots == 0 {
+                            break;
+                        }
+                        if !self.cache.contains_key(&i) {
+                            self.request_page(i, false);
+                            slots -= 1;
+                        }
                     }
                 }
             }
             let p = self.page;
-            self.cache.retain(|k, _| k.abs_diff(p) <= CACHE_RADIUS);
             // 再依記憶體預算修剪：離目前頁面最遠的先丟（目前這一組與前後各一頁一定保留）
             let mut total = self.cache_bytes();
             while total > MAX_CACHE_BYTES {
@@ -8110,8 +8294,6 @@ impl eframe::App for App {
         // 還有頁面在背景解碼：先繼續顯示上一個畫面，避免空白或閃爍
         if pending && errors.is_empty() {
             frames.clone_from(&self.last_view);
-        } else if errors.is_empty() && !frames.is_empty() {
-            self.last_view.clone_from(&frames);
         }
 
         // ── 視窗標題 ──
@@ -8475,6 +8657,22 @@ impl eframe::App for App {
                                     }
                                 }
                             });
+                            ui.menu_button(tr(lang, "預讀頁數"), |ui| {
+                                for count in PREFETCH_OPTIONS {
+                                    if ui
+                                        .radio(
+                                            self.state.prefetch_pages() == count,
+                                            count.to_string(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.state.prefetch_pages = Some(count);
+                                        self.state.save();
+                                        ctx.request_repaint();
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                             ui.menu_button(tr(lang, "旋轉頁面"), |ui| {
                                 ui.add_enabled_ui(
                                     self.book.is_some() && self.video_player.is_none(),
@@ -8495,6 +8693,7 @@ impl eframe::App for App {
                             ui.checkbox(&mut self.trim_margins, tr(lang, "自動裁白邊"));
                             ui.checkbox(&mut self.state.auto_tone.brightness, tr(lang, "自動亮度"));
                             ui.checkbox(&mut self.state.auto_tone.contrast, tr(lang, "自動對比"));
+                            ui.checkbox(&mut self.state.reduce_moire, tr(lang, "抑制漫畫摩爾紋"));
                             ui.separator();
                             ui.menu_button(tr(lang, "縮圖模式"), |ui| {
                                 for (mode, label) in [
@@ -9266,24 +9465,31 @@ impl eframe::App for App {
             self.state.save();
         }
         let resampling = self.state.resampling;
-        if resampling != resampling_before
-            || self.state.auto_tone != tone_before
-            || self.trim_margins != trim_before
-        {
+        let effects_changed = self.page_effects() != effects_before;
+        if resampling != resampling_before || effects_changed {
             self.state.save();
-            if self.trim_margins != trim_before {
+            if self.trim_margins != effects_before.trim_margins {
                 self.paged_scroll_position = None;
             }
-            if self.state.auto_tone != tone_before
-                || self.trim_margins != trim_before
+            if effects_changed
                 || (resampling == Resampling::Linear) != (resampling_before == Resampling::Linear)
             {
-                self.reset_pages();
+                // Frames were selected before the menu handled this input.
+                // Keep the last committed view until the new effects are ready.
+                self.reset_decodes();
+                self.resampler.invalidate();
+                if !continuous {
+                    pending = true;
+                    frames.clone_from(&self.last_view);
+                }
                 ctx.request_repaint();
             }
         }
-        if !continuous {
-            self.resampler.prepare(ctx, resampling, &frames);
+        if browsing
+            || (resampling == Resampling::Linear && !pending)
+            || (!continuous && frames.is_empty())
+        {
+            self.resampler.clear();
         }
         let fullscreen_reader = self.fullscreen && can_jump_to_page;
         if !fullscreen_reader {
@@ -9403,58 +9609,50 @@ impl eframe::App for App {
 
                 let wheel_zoom =
                     ctx.input(|input| reader_zoom_wheel(input, panel, overlay_blocks_input));
-                let spread_enabled = self.spread;
-                let cover_blank = spread_enabled
-                    && self.cover_alone
-                    && self.spread_layout.has_cover()
-                    && !self.spread_layout.is_wide(0)
-                    && matches!(frames.as_slice(), [(0, ..)]);
                 let rotation = self.rotation;
-                let page_sizes = |fit: Fit| {
-                    frames.iter().map(move |(_, texture, original_size)| {
-                        rotation.size(fit.page_size(texture.size_vec2(), *original_size))
-                    })
-                };
-                let content_size = |fit| {
-                    let mut size = egui::Vec2::ZERO;
-                    for page in page_sizes(fit) {
-                        size.x += page.x;
-                        size.y = size.y.max(page.y);
-                    }
-                    if cover_blank {
-                        size.x *= 2.0;
-                    }
-                    size
-                };
                 if wheel_zoom != 0.0 {
-                    let current_scale = self.fit.scale(panel.size(), content_size(Fit::Fixed(100)));
+                    let fixed_sizes = frames.iter().map(|(_, texture, original_size)| {
+                        rotation
+                            .size(Fit::Fixed(100).page_size(texture.size_vec2(), *original_size))
+                    });
+                    let content = spread_size(fixed_sizes, self.cover_blank(&vis));
+                    let current_scale = self.fit.scale(panel.size(), content);
                     self.fit = self.fit.step_fixed(current_scale, wheel_zoom > 0.0);
                 }
+                if !pending && resampling != Resampling::Linear && !vis.is_empty() {
+                    let dpi = ctx.pixels_per_point();
+                    let requests = self.resize_group(&vis, panel.size(), dpi);
+                    let neighbors =
+                        self.resize_neighbors(vis[0], *vis.last().unwrap(), panel.size(), dpi);
+                    if !self.resampler.prepare(ctx, &vis, requests, neighbors) {
+                        pending = true;
+                        frames.clone_from(&self.last_view);
+                        if frames.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(tr(self.state.language, "載入中…"));
+                            });
+                            return;
+                        }
+                    }
+                }
+                if !pending && errors.is_empty() {
+                    self.last_view.clone_from(&frames);
+                }
+                let cover_blank = matches!(frames.as_slice(), [(0, ..)]) && self.cover_blank(&[0]);
                 let fit = self.fit;
-                let content = content_size(fit);
+                let sizes = frames.iter().map(|(_, texture, original_size)| {
+                    rotation.size(fit.page_size(texture.size_vec2(), *original_size))
+                });
+                let content = spread_size(sizes.clone(), cover_blank);
                 let scale = fit.scale(panel.size(), content);
-                let pixels_per_point = ctx.pixels_per_point();
                 let imgs: Vec<_> = frames
                     .iter()
-                    .zip(page_sizes(fit))
-                    .map(|((page, original, _), size)| {
-                        let mut texture = original.id();
-                        if let Some(Slot::Ready(image)) = self.cache.get(page) {
-                            if let Some(source) = &image.resample_source {
-                                if image.frames[0].0.id() == original.id() {
-                                    let target = rotation.size(size) * scale * pixels_per_point;
-                                    texture = self
-                                        .resampler
-                                        .texture(original, source, target, resampling);
-                                }
-                            }
-                        }
-                        PaintPage {
-                            index: *page,
-                            texture,
-                            original: original.id(),
-                            size,
-                        }
+                    .zip(sizes)
+                    .map(|((page, original, _), size)| PaintPage {
+                        index: *page,
+                        texture: self.resampler.texture(original.id()),
+                        original: original.id(),
+                        size,
                     })
                     .collect();
 
