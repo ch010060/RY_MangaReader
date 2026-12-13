@@ -10,7 +10,78 @@ use super::{
     MAX_CACHE_BYTES,
 };
 use eframe::egui;
+use std::ops::Range;
 use std::time::Duration;
+
+// Decode and resize must agree about both the window and the order of work.
+struct ScrollWindow {
+    visible: Range<usize>,
+    priority: Vec<usize>,
+    load: Range<usize>,
+    neighbors: Vec<usize>,
+}
+
+impl ScrollWindow {
+    // Record the closest departed page last, so it becomes the most recent.
+    fn departed<'a>(&'a self, previous: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        let above = previous.iter().take_while(|&&p| p < self.visible.start);
+        let below = previous
+            .iter()
+            .rev()
+            .take_while(|&&p| p >= self.visible.end);
+        above.chain(below).copied()
+    }
+
+    fn new(
+        visible: Range<usize>,
+        active: usize,
+        count: usize,
+        ahead: usize,
+        backward: bool,
+    ) -> Self {
+        let (above, below) = if backward { (ahead, 1) } else { (1, ahead) };
+        let load = visible.start.saturating_sub(above)..(visible.end + below).min(count);
+        let up = (load.start..visible.start).rev();
+        let down = visible.end..load.end;
+        let neighbors = if backward {
+            up.chain(down).collect()
+        } else {
+            down.chain(up).collect()
+        };
+        let mut priority: Vec<_> = visible.clone().collect();
+        if visible.contains(&active) {
+            priority[..=active - visible.start].rotate_right(1);
+        }
+        Self {
+            visible,
+            priority,
+            load,
+            neighbors,
+        }
+    }
+}
+
+// Require a small net movement against the current direction. Noise from
+// inertial scrolling should not cancel a whole window of useful work.
+#[derive(Default)]
+struct ScrollMotion {
+    opposing: f32,
+}
+
+impl ScrollMotion {
+    fn update(&mut self, backward: &mut bool, delta: f32, forced: bool) {
+        if forced {
+            self.opposing = 0.0;
+            return;
+        }
+        let change = if *backward { delta } else { -delta };
+        self.opposing = (self.opposing + change).max(0.0);
+        if self.opposing >= 12.0 {
+            *backward = !*backward;
+            self.opposing = 0.0;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Bookmark {
@@ -47,6 +118,8 @@ pub(crate) struct ContinuousReader {
     next_top: (usize, f32),
     seek: Option<(usize, f32)>,
     offset: f32,
+    motion: ScrollMotion,
+    last_presented: Vec<usize>,
     pinned: bool,
     // Preserve a thumbnail click through reflows until the first manual scroll.
     pinned_center: Option<f32>,
@@ -63,12 +136,15 @@ impl ContinuousReader {
             next_top: (0, 0.0),
             seek: None,
             offset: 0.0,
+            motion: ScrollMotion::default(),
+            last_presented: Vec::new(),
             pinned: false,
             pinned_center: None,
         }
     }
 
     pub(crate) fn reset(&mut self, pages: usize, top: (usize, f32)) {
+        self.clear_recent();
         self.layout.reset(pages);
         self.sizes.clear();
         self.sizes.resize(pages, None);
@@ -80,6 +156,18 @@ impl ContinuousReader {
         self.offset = 0.0;
         self.pinned = true;
         self.pinned_center = None;
+    }
+
+    pub(super) fn clear_recent(&mut self) {
+        self.last_presented.clear();
+        self.motion = ScrollMotion::default();
+    }
+
+    pub(super) fn remember_presented(&mut self, pages: &[usize]) {
+        if self.last_presented != pages {
+            self.last_presented.clear();
+            self.last_presented.extend_from_slice(pages);
+        }
     }
 
     pub(crate) fn seek_to(&mut self, page: usize) {
@@ -246,6 +334,11 @@ impl App {
         let before_page = self.page;
         let before_top = self.continuous.top;
         let output = area.show_viewport(ui, |ui, viewport| {
+            self.continuous.motion.update(
+                &mut self.prefetch_back,
+                viewport.min.y - self.continuous.offset,
+                forced_offset.is_some(),
+            );
             self.page = self.continuous.track(
                 viewport.min.y,
                 viewport.height(),
@@ -257,10 +350,22 @@ impl App {
                 .continuous
                 .layout
                 .visible(viewport.min.y, viewport.max.y);
-            let load_range = visible.start.saturating_sub(1)
-                ..(visible.end + self.state.prefetch_pages()).min(count);
-            *self.page_work.lock().unwrap() = load_range.clone();
-            self.cache.retain(|page, _| load_range.contains(page));
+            let window = ScrollWindow::new(
+                visible,
+                self.page,
+                count,
+                self.state.prefetch_pages(),
+                self.prefetch_back,
+            );
+            *self.page_work.lock().unwrap() = window.load.clone();
+            // Only pages actually painted on the previous frame qualify. A
+            // scroll can move several tiles off screen in one update.
+            for page in window.departed(&self.continuous.last_presented) {
+                if self.cacheable_page(page) {
+                    self.recent_pages.record(&[page]);
+                }
+            }
+            let active_bytes = self.retain_page_cache(&window.priority, &window.load);
             // Queue the tracked page first, then the other visible pages, then neighbors.
             let pending = self
                 .cache
@@ -270,27 +375,24 @@ impl App {
             let mut available = super::reader_budget::page_workers()
                 .max(4)
                 .saturating_sub(pending);
-            let prefetch = (self.cache_bytes() < MAX_CACHE_BYTES * 3 / 5)
-                .then_some((visible.end..load_range.end).chain(load_range.start..visible.start));
-            let priority = visible.contains(&self.page).then_some(self.page);
-            for page in priority
-                .into_iter()
-                .chain(visible.clone())
+            let prefetch = (active_bytes < MAX_CACHE_BYTES * 3 / 5)
+                .then_some(window.neighbors.iter().copied());
+            for page in window
+                .priority
+                .iter()
+                .copied()
                 .chain(prefetch.into_iter().flatten())
             {
                 if available == 0 {
                     break;
                 }
                 if !self.cache.contains_key(&page) {
-                    self.request_page(page, visible.contains(&page));
+                    self.request_page(page, window.visible.contains(&page));
                     available -= 1;
                 }
             }
             let mut bytes = self.cache_bytes();
-            for page in (visible.end..load_range.end)
-                .rev()
-                .chain(load_range.start..visible.start)
-            {
+            for &page in window.neighbors.iter().rev() {
                 if bytes <= MAX_CACHE_BYTES {
                     break;
                 }
@@ -316,11 +418,11 @@ impl App {
             } else {
                 None
             };
-            let current_page_ready = visible.contains(&self.page)
+            let current_page_ready = window.visible.contains(&self.page)
                 && matches!(self.cache.get(&self.page), Some(Slot::Ready(_)));
             self.update_animation_clock(current_page_ready);
             let nav =
-                self.paint_continuous_pages(ui, region, visible, presented, show_file_info, click);
+                self.paint_continuous_pages(ui, region, window, presented, show_file_info, click);
             (
                 matches!(self.cache.get(&self.page), Some(Slot::Failed(_))),
                 nav,
@@ -357,7 +459,7 @@ impl App {
         &mut self,
         ui: &egui::Ui,
         region: egui::Rect,
-        visible: std::ops::Range<usize>,
+        window: ScrollWindow,
         presented: &mut Vec<usize>,
         show_file_info: bool,
         click: Option<(egui::Pos2, egui::Rect)>,
@@ -366,6 +468,7 @@ impl App {
         let lang = self.state.language;
         let resampling = self.image.resampling;
         let looping = !matches!(self.playback, Playback::Forward | Playback::Reverse);
+        let visible = window.visible;
         let frames: Vec<_> = visible
             .clone()
             .filter_map(|page| {
@@ -399,12 +502,20 @@ impl App {
                     resampling,
                 )
             };
-            let range = self.page_work.lock().unwrap().clone();
-            let current = visible.clone().filter_map(request).collect();
-            let neighbors = (visible.end..range.end)
-                .chain(range.start..visible.start)
-                .filter_map(request)
-                .collect();
+            let current = window.priority.into_iter().filter_map(request).collect();
+            let mut neighbors: Vec<_> = window.neighbors.into_iter().filter_map(request).collect();
+            // Retain only matching completed textures, after active work. A
+            // resize or rotation must not start new jobs for offscreen history.
+            for group in self.recent_pages.groups() {
+                let page = group[0];
+                if !window.load.contains(&page) {
+                    if let Some(job) = request(page) {
+                        if self.resampler.cached(std::slice::from_ref(&job)) {
+                            neighbors.push(job);
+                        }
+                    }
+                }
+            }
             self.resampler.prepare_continuous(ctx, current, neighbors);
         }
         let mut frames = frames.into_iter().peekable();
@@ -490,6 +601,46 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_pages_lead_and_preloads_follow_the_scroll_direction() {
+        let down = ScrollWindow::new(7..10, 8, 30, 5, false);
+        assert_eq!(down.priority, [8, 7, 9]);
+        assert_eq!(down.load, 6..15);
+        assert_eq!(down.neighbors, [10, 11, 12, 13, 14, 6]);
+        let up = ScrollWindow::new(7..10, 8, 30, 5, true);
+        assert_eq!(up.priority, down.priority);
+        assert_eq!(up.load, 2..11);
+        assert_eq!(up.neighbors, [6, 5, 4, 3, 2, 10]);
+        assert_eq!(ScrollWindow::new(0..1, 0, 3, 10, true).neighbors, [1]);
+        assert_eq!(ScrollWindow::new(2..3, 2, 3, 10, false).neighbors, [1]);
+        assert_eq!(ScrollWindow::new(0..1, 0, 1, 1, true).neighbors, []);
+    }
+
+    #[test]
+    fn only_painted_pages_leaving_the_viewport_enter_history() {
+        let window = ScrollWindow::new(7..10, 7, 30, 5, false);
+        let exits = |prev: &[usize]| window.departed(prev).collect::<Vec<_>>();
+        assert_eq!(exits(&[2, 4, 7]), [2, 4]);
+        assert_eq!(exits(&[8, 9, 10, 12]), [12, 10]);
+        assert!(exits(&[7, 9]).is_empty());
+    }
+
+    #[test]
+    fn small_reversals_and_reflow_do_not_flip_preload_direction() {
+        let mut motion = ScrollMotion::default();
+        let mut backward = false;
+        for dy in [-5.0, 4.0, -6.0, 1.0] {
+            motion.update(&mut backward, dy, false);
+            assert!(!backward);
+        }
+        motion.update(&mut backward, -6.0, false);
+        assert!(backward);
+        motion.update(&mut backward, 900.0, true);
+        assert!(backward);
+        motion.update(&mut backward, 15.0, false);
+        assert!(!backward);
+    }
 
     #[test]
     fn thumbnail_focus_survives_decode_but_not_manual_scroll_or_next_jump() {
