@@ -209,6 +209,7 @@ as declared by their package manifests.
 - emath 0.29.1
 - epaint 0.29.1
 - euclid 0.22.14
+- fast_image_resize 5.5.0
 - fdeflate 0.3.7
 - find-msvc-tools 0.1.16
 - flate2 1.1.11

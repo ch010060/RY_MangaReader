@@ -1,4 +1,5 @@
 use eframe::egui;
+use fast_image_resize as fir;
 use image::{imageops::FilterType, RgbaImage};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
@@ -243,8 +244,13 @@ impl Resampler {
         let (jobs, work) = mpsc::channel::<ResizeRequest>();
         let (ready, results) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut resizer = fir::Resizer::new();
             while let Ok(ResizeRequest { key, image }) = work.recv() {
-                let resized = resize(&image, key.size, key.filter);
+                let resized = resize(&mut resizer, &image, key.size, key.filter);
+                // Avoid retaining a worst-case scratch buffer after one large page.
+                if resizer.size_of_internal_buffers() > 32 << 20 {
+                    resizer.reset_internal_buffers();
+                }
                 if ready.send((key, resized)).is_err() {
                     break;
                 }
@@ -400,7 +406,59 @@ impl Resampler {
     }
 }
 
-fn resize(source: &egui::ColorImage, size: [u32; 2], filter: Resampling) -> egui::ColorImage {
+fn resize(
+    resizer: &mut fir::Resizer,
+    source: &egui::ColorImage,
+    size: [u32; 2],
+    filter: Resampling,
+) -> egui::ColorImage {
+    simd_resize(resizer, source, size, filter)
+        .unwrap_or_else(|| fallback_resize(source, size, filter))
+}
+
+fn simd_resize(
+    resizer: &mut fir::Resizer,
+    source: &egui::ColorImage,
+    size: [u32; 2],
+    filter: Resampling,
+) -> Option<egui::ColorImage> {
+    if resizer.cpu_extensions() == fir::CpuExtensions::None {
+        return None;
+    }
+    let kernel = match filter {
+        Resampling::Bicubic => fir::FilterType::CatmullRom,
+        Resampling::Lanczos3 => fir::FilterType::Lanczos3,
+        Resampling::Linear => return None,
+    };
+    // egui's RGBA bytes already contain premultiplied alpha. Borrow both
+    // buffers directly and convolve all four channels exactly once.
+    let input = fir::images::ImageRef::new(
+        source.size[0] as u32,
+        source.size[1] as u32,
+        source.as_raw(),
+        fir::PixelType::U8x4,
+    )
+    .ok()?;
+    let mut output = egui::ColorImage::new(size.map(|n| n as usize), egui::Color32::TRANSPARENT);
+    let mut dst = fir::images::Image::from_slice_u8(
+        size[0],
+        size[1],
+        output.as_raw_mut(),
+        fir::PixelType::U8x4,
+    )
+    .ok()?;
+    let options = fir::ResizeOptions::new()
+        .resize_alg(fir::ResizeAlg::Convolution(kernel))
+        .use_alpha(false);
+    resizer.resize(&input, &mut dst, &options).ok()?;
+    Some(output)
+}
+
+fn fallback_resize(
+    source: &egui::ColorImage,
+    size: [u32; 2],
+    filter: Resampling,
+) -> egui::ColorImage {
     let pixels = source
         .pixels
         .iter()
@@ -538,6 +596,21 @@ mod tests {
     }
 
     #[test]
+    fn accelerated_resize_preserves_premultiplied_alpha_and_matches_fallback_on_flat_colors() {
+        let mut resizer = fir::Resizer::new();
+        let pixel = egui::Color32::from_rgba_premultiplied(64, 32, 16, 128);
+        let image = egui::ColorImage::new([68, 96], pixel);
+        for filter in [Resampling::Lanczos3, Resampling::Bicubic] {
+            for size in [[37, 53], [98, 139]] {
+                let actual = resize(&mut resizer, &image, size, filter);
+                let fallback = fallback_resize(&image, size, filter);
+                assert_eq!(actual.pixels, fallback.pixels);
+                assert!(actual.pixels.iter().all(|&p| p == pixel));
+            }
+        }
+    }
+
+    #[test]
     fn old_resize_results_cannot_override_a_new_target_or_filter() {
         let ctx = egui::Context::default();
         let mut r = Resampler::new(ctx.clone());
@@ -626,8 +699,9 @@ mod tests {
         for row in source.pixels.chunks_exact_mut(12) {
             row[4..8].fill(egui::Color32::WHITE);
         }
-        let bicubic = resize(&source, [7, 5], Resampling::Bicubic);
-        let lanczos = resize(&source, [7, 5], Resampling::Lanczos3);
+        let mut resizer = fir::Resizer::new();
+        let bicubic = resize(&mut resizer, &source, [7, 5], Resampling::Bicubic);
+        let lanczos = resize(&mut resizer, &source, [7, 5], Resampling::Lanczos3);
         assert_eq!(bicubic.size, [7, 5]);
         assert_eq!(lanczos.size, [7, 5]);
         assert_eq!(lanczos.pixels.len(), 35);
