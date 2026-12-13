@@ -810,9 +810,17 @@ fn load_wanted_page(
     }))
 }
 
-fn paged_work(first: usize, last: usize, waiting: bool, ahead: usize) -> std::ops::Range<usize> {
+fn paged_work(
+    first: usize,
+    last: usize,
+    waiting: bool,
+    ahead: usize,
+    backward: bool,
+) -> std::ops::Range<usize> {
     if waiting {
         first..last + 1
+    } else if backward {
+        first.saturating_sub(ahead)..last + 2
     } else {
         first.saturating_sub(1)..last + 1 + ahead
     }
@@ -820,10 +828,18 @@ fn paged_work(first: usize, last: usize, waiting: bool, ahead: usize) -> std::op
 
 #[test]
 fn busy_spreads_skip_queued_neighbors_then_reenable_prefetch() {
-    assert_eq!(paged_work(39, 40, false, 5), 38..46);
-    assert_eq!(paged_work(39, 40, true, 5), 39..41);
-    assert_eq!(paged_work(39, 40, false, 2), 38..43);
-    assert_eq!(paged_work(0, 0, false, 2), 0..3);
+    assert_eq!(paged_work(39, 40, false, 5, false), 38..46);
+    assert_eq!(paged_work(39, 40, true, 5, false), 39..41);
+    assert_eq!(paged_work(39, 40, false, 2, false), 38..43);
+    assert_eq!(paged_work(0, 0, false, 2, false), 0..3);
+}
+
+#[test]
+fn backward_turns_mirror_the_prefetch_budget_and_prioritize_pending_pages() {
+    assert_eq!(paged_work(39, 40, false, 5, true), 34..42);
+    assert_eq!(paged_work(39, 40, true, 5, true), 39..41);
+    assert_eq!(paged_work(1, 1, false, 5, true), 0..3);
+    assert_eq!(paged_work(0, 0, false, 5, true), 0..2);
 }
 
 fn spawn_page_workers(
@@ -4871,6 +4887,8 @@ struct App {
     // 背景解碼頁面
     page_tx: Sender<PageJob>,
     page_rx: Receiver<PageResult>,
+    // Last actual page turn, independent of the visual left/right arrangement.
+    prefetch_back: bool,
     page_gen: Arc<AtomicU64>,
     page_work: Arc<Mutex<std::ops::Range<usize>>>,
     page_request_id: u64,
@@ -5108,6 +5126,7 @@ impl App {
             page_rx,
             page_gen,
             page_work,
+            prefetch_back: false,
             page_request_id: 0,
             resampler: Resampler::new(ctx.clone()),
             rotation: Rotation::default(),
@@ -5923,6 +5942,7 @@ impl App {
     }
 
     fn reset_pages(&mut self) {
+        self.prefetch_back = false;
         self.resampler.clear();
         self.reset_decodes();
     }
@@ -6139,11 +6159,15 @@ impl App {
             .copied()
             .zip(geometry)
             .filter_map(|((id, source, _), page)| {
-                ResizeRequest::new(
+                ResizeRequest::cropped(
                     id,
                     source.as_ref()?,
-                    self.rotation.size(page.texture_size) * scale * pixels_per_point,
+                    self.rotation
+                        .size(egui::vec2(page.size.x, page.texture_size.y))
+                        * scale
+                        * pixels_per_point,
                     self.image.resampling,
+                    self.rotation.source_rect(page.uv()),
                 )
             })
             .collect()
@@ -6167,19 +6191,31 @@ impl App {
             }
         };
         let mut neighbors = Vec::new();
+        // Work outward from the current group. Keep the nearest group on
+        // the other side warm in case the reader immediately turns back.
+        let mut prev = first;
         let mut next = last + 1;
-        while next < window.end.min(len) {
-            let pages = group(next);
-            if pages[0] != next {
-                break;
+        while prev > window.start || next < window.end.min(len) {
+            for backward in [self.prefetch_back, !self.prefetch_back] {
+                let pages = if backward && prev > window.start {
+                    let pages = group(prev - 1);
+                    prev = pages[0];
+                    pages
+                } else if !backward && next < window.end.min(len) {
+                    let pages = group(next);
+                    if pages[0] != next {
+                        next = len;
+                        continue;
+                    }
+                    next += pages.len();
+                    pages
+                } else {
+                    continue;
+                };
+                if pages[0] > last || *pages.last().unwrap() < first {
+                    neighbors.push(self.resize_group(&pages, viewport, pixels_per_point));
+                }
             }
-            neighbors.push(self.resize_group(&pages, viewport, pixels_per_point));
-            next += pages.len();
-        }
-        if first > 0 {
-            let prev = group(first - 1);
-            let at = neighbors.len().min(1);
-            neighbors.insert(at, self.resize_group(&prev, viewport, pixels_per_point));
         }
         neighbors
     }
@@ -6213,11 +6249,14 @@ impl App {
         let pages = self.resolve_pages(ctx);
         if !self.continuous_reading {
             if let (Some(&first), Some(&last)) = (pages.first(), pages.last()) {
-                // Limit pending work to the new spread until its pixels are
-                // ready. Workers can then skip superseded jobs in the FIFO.
+                // A cold jump must supersede queued work. If the target is
+                // already in flight, keep useful neighbors running. Cancelling
+                // them on every turn can starve a sequence of expensive pages.
+                // New preloads still wait for the entire visible group.
                 let waiting = self.awaiting_visible_pages(&pages);
                 let ahead = self.state.prefetch_pages();
-                let mut range = paged_work(first, last, waiting, ahead);
+                let cold = waiting && pages.iter().any(|page| !self.cache.contains_key(page));
+                let mut range = paged_work(first, last, cold, ahead, self.prefetch_back);
                 if self.spread && !waiting {
                     range = self.spread_layout.complete_window(
                         range,
@@ -6288,6 +6327,7 @@ impl App {
             let Some(next) = self.spread_layout.deferred_target(first, last) else {
                 return;
             };
+            self.prefetch_back = next < first;
             self.page = next;
         }
         if self.spread_layout.has_turns() {
@@ -6394,6 +6434,7 @@ impl App {
         } else if first > 0 {
             // Resolve the group containing the immediately preceding page.
             self.seek_page(first - 1);
+            self.prefetch_back = true;
         } else {
             self.switch_book(false, true);
         }
@@ -7660,6 +7701,7 @@ struct PaintPage {
     index: usize,
     texture: egui::TextureId,
     original: egui::TextureId,
+    source_width: f32,
     geometry: reader_tools::PageGeometry,
 }
 
@@ -7802,6 +7844,7 @@ mod reader_continuity_tests {
                 index: i,
                 texture: egui::TextureId::User(i as u64),
                 original: egui::TextureId::User(i as u64),
+                source_width: 204.0,
                 geometry: reader_tools::PageGeometry::single(egui::vec2(201.0, 300.0)),
             });
             pages[0].geometry.texture_size = egui::vec2(204.0, 280.0);
@@ -7837,12 +7880,13 @@ mod reader_continuity_tests {
                 mesh.calc_bounds().intersect(s.clip_rect)
             })
             .collect();
-        let [padding, left, right] = bounds.as_slice() else {
-            panic!("expected a white margin and two pages")
+        let [padding, edge, left, right] = bounds.as_slice() else {
+            panic!("expected a white margin, clamped edge and two pages")
         };
         assert_eq!(padding.bottom(), left.top());
         assert_eq!(padding.right(), right.left());
-        assert_eq!(left.right(), right.left());
+        assert_eq!(left.right(), edge.left());
+        assert_eq!(edge.right(), right.left());
         assert_eq!(left.bottom(), right.bottom());
     }
 
@@ -7861,6 +7905,7 @@ mod reader_continuity_tests {
                             index: 0,
                             texture,
                             original: texture,
+                            source_width: 100.0,
                             geometry: reader_tools::PageGeometry::single(egui::vec2(200.0, 300.0)),
                         }],
                         PagePaintOptions {
@@ -7939,9 +7984,6 @@ fn paint_pages(
             egui::pos2(slot.left(), rect.top()),
             egui::pos2(slot.right(), rect.bottom()),
         );
-        let u = -page.geometry.offset.x / page.geometry.texture_size.x;
-        let width = page.geometry.size.x / page.geometry.texture_size.x;
-        let uv = egui::Rect::from_min_size(egui::pos2(u, 0.0), egui::vec2(width, 1.0));
         // Restore only the blank rows needed to line up the two halves. Never
         // fill behind transparent artwork or draw over the join.
         for (top, bottom) in [(slot.top(), rect.top()), (rect.bottom(), slot.bottom())] {
@@ -7957,7 +7999,14 @@ fn paint_pages(
                 painter.add(mesh);
             }
         }
-        rotation.paint(painter, page.texture, image_rect, uv);
+        // Resampled textures already exclude the gutter. Raw textures (linear
+        // mode or a fast turn) need a clamp at the last retained texel center.
+        let uv = if page.texture == page.original {
+            page.geometry.uv()
+        } else {
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.))
+        };
+        rotation.paint_page(painter, page.texture, image_rect, uv, page.source_width);
         if image_rect.intersect(painter.clip_rect()).is_positive() {
             presented.push(page.index);
         }
@@ -8437,7 +8486,9 @@ impl eframe::App for App {
                 // While foreground work narrows the job range, retain nearby
                 // decoded images for a quick return. Drop stale entries before
                 // counting bytes and pending slots in the new window.
-                let keep = if waiting {
+                let keep = if waiting && self.prefetch_back {
+                    first.saturating_sub(self.state.prefetch_pages() + 1)..last + 3
+                } else if waiting {
                     first.saturating_sub(2)..last + self.state.prefetch_pages() + 2
                 } else {
                     window.clone()
@@ -8455,7 +8506,16 @@ impl eframe::App for App {
                             .filter(|s| matches!(s, Slot::Pending(_)))
                             .count(),
                     );
-                    for i in (last + 1..window.end.min(len)).chain((window.start..first).rev()) {
+                    let mut forward = last + 1..window.end.min(len);
+                    let mut backward = (window.start..first).rev();
+                    let reverse = self.prefetch_back;
+                    for i in std::iter::from_fn(|| {
+                        if reverse {
+                            backward.next().or_else(|| forward.next())
+                        } else {
+                            forward.next().or_else(|| backward.next())
+                        }
+                    }) {
                         if slots == 0 {
                             break;
                         }
@@ -9642,6 +9702,7 @@ impl eframe::App for App {
                         index: *page,
                         texture: self.resampler.texture(original.id()),
                         original: original.id(),
+                        source_width: rotation.size(original.size_vec2()).x,
                         geometry,
                     })
                     .collect();
