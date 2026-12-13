@@ -29,6 +29,7 @@ mod icons;
 mod image_display;
 mod jpeg_thumb;
 mod jpeg_xl;
+mod jump_history;
 mod page_jump;
 mod page_overview;
 mod page_scrub;
@@ -3122,14 +3123,14 @@ fn tr(language: Language, traditional: &'static str) -> &'static str {
         (Language::SimplifiedChinese, "頁面總覽") => "页面总览",
         (Language::English, "頁面總覽") => "Page overview",
         (Language::Japanese, "頁面總覽") => "ページ一覧",
-        (Language::SimplifiedChinese, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
-            "方向键选页　Enter 跳转　Tab / Esc 返回"
+        (Language::SimplifiedChinese, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回") => {
+            "方向键选页　Space 预览　Enter 跳转　Tab / Esc 返回"
         }
-        (Language::English, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
-            "Arrows to select    Enter to jump    Tab / Esc to return"
+        (Language::English, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回") => {
+            "Arrows select    Space previews    Enter jumps    Tab / Esc returns"
         }
-        (Language::Japanese, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回") => {
-            "矢印で選択　Enter で移動　Tab / Esc で戻る"
+        (Language::Japanese, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回") => {
+            "矢印で選択　Space でプレビュー　Enter で移動　Tab / Esc で戻る"
         }
         (Language::SimplifiedChinese, "從此頁重新配對") => "从此页重新配对",
         (Language::English, "從此頁重新配對") => "Group from this page",
@@ -4795,6 +4796,7 @@ struct App {
     spread_layout: reader_layout::SpreadLayout,
     spread_starts: std::collections::BTreeSet<usize>,
     page_jump: Option<page_jump::PageJump>,
+    jump_history: jump_history::JumpHistory,
     page_overview: Option<page_overview::PageOverview>,
     page_scrub: page_scrub::PageScrub,
     reader_hud: file_info::ReaderHud,
@@ -5040,6 +5042,7 @@ impl App {
             spread_layout: Default::default(),
             spread_starts: Default::default(),
             page_jump: None,
+            jump_history: Default::default(),
             page_overview: None,
             page_scrub: Default::default(),
             reader_hud: Default::default(),
@@ -5392,6 +5395,7 @@ impl App {
 
     fn close_book(&mut self) {
         self.save_aspects();
+        self.jump_history = Default::default();
         self.page_jump = None;
         self.page_overview = None;
         self.reading_round = ReadingRound::default();
@@ -5483,7 +5487,7 @@ impl App {
         if let (Some(Book::Folder { files }), Some(bp)) = (&self.book, &self.book_path) {
             if path.parent() == Some(bp.as_path()) {
                 if let Some(pos) = files.iter().position(|f| f == &path) {
-                    self.seek_page(pos);
+                    self.jump_to_page(pos);
                     return;
                 }
             }
@@ -5509,6 +5513,7 @@ impl App {
             let cur = files.get(self.page).cloned();
             if let Ok(new_files) = list_images(&dir, self.sort) {
                 if *files != new_files {
+                    self.jump_history = Default::default();
                     let source = self
                         .reading_round
                         .source
@@ -5767,6 +5772,7 @@ impl App {
             FileInfo::default()
         };
         self.book = Some(book);
+        self.jump_history = Default::default();
         self.book_path = Some(effective);
         self.prepare_spreads(source_stamp);
         self.page = page;
@@ -6376,7 +6382,7 @@ impl App {
         } else {
             self.page.saturating_sub(count)
         };
-        self.seek_page(page);
+        self.jump_to_page(page);
     }
 
     fn go_prev(&mut self, ctx: &egui::Context) {
@@ -6701,11 +6707,11 @@ impl App {
     }
 
     fn go_first(&mut self) {
-        self.seek_page(0);
+        self.jump_to_page(0);
     }
 
     fn go_last(&mut self) {
-        self.seek_page(self.book_len().saturating_sub(1));
+        self.jump_to_page(self.book_len().saturating_sub(1));
     }
 
     // ── 右側：縮圖瀏覽 ──
@@ -8339,6 +8345,13 @@ impl eframe::App for App {
                 self.adjust_video_volume(-0.05);
             }
         } else if self.book.is_some() {
+            if can_jump_to_page
+                && !overlay_blocks_input
+                && !typing_in_text
+                && !self.page_scrub.is_dragging()
+            {
+                self.handle_jump_history(ctx);
+            }
             if !self.spread
                 || continuous_before
                 || overlay_blocks_input
@@ -8711,6 +8724,10 @@ impl eframe::App for App {
                             if ui.button(tr(lang, "清除閱覽紀錄與上次位置")).clicked() {
                                 self.spread_layout.aspect_key = None;
                                 self.state.clear_reading_history();
+                                if self.book.is_some() {
+                                    self.restore_reading_defaults(ctx);
+                                }
+                                self.jump_history = Default::default();
                                 self.validated_read.clear();
                                 self.cancel_pending_finish();
                                 clear_tree_expansion_state(ctx, &self.tree_roots);
@@ -9836,11 +9853,7 @@ impl eframe::App for App {
                 UiAction::Open(p) => self.open_entry(p),
                 UiAction::Browse(d) => self.browse_to(d),
                 UiAction::CloseBook => self.close_book(),
-                UiAction::GotoPage(i) => {
-                    if i < self.book_len() {
-                        self.seek_page(i);
-                    }
-                }
+                UiAction::GotoPage(i) => self.jump_to_page(i),
             }
             ctx.request_repaint();
         }
@@ -9877,7 +9890,7 @@ impl eframe::App for App {
             _ => {}
         }
         if let Some(p) = new_page {
-            self.seek_page(p);
+            self.jump_to_page(p);
             ctx.request_repaint();
         }
 

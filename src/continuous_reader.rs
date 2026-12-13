@@ -83,7 +83,11 @@ impl ContinuousReader {
     }
 
     pub(crate) fn seek_to(&mut self, page: usize) {
-        self.seek = Some((page, 0.0));
+        self.seek_position((page, 0.0));
+    }
+
+    pub(crate) fn seek_position(&mut self, top: (usize, f32)) {
+        self.seek = Some(top);
         self.pinned = true;
         self.pinned_center = None;
     }
@@ -192,6 +196,7 @@ fn continuous_click_nav(click: egui::Pos2, viewport: egui::Rect, image: egui::Re
 
 impl App {
     pub(crate) fn seek_toc_page(&mut self, (page, fraction): (usize, f32)) {
+        self.record_jump(page, fraction > 0.0);
         self.seek_page(page);
         if fraction > 0.0 {
             self.continuous.pinned_center = Some(fraction);

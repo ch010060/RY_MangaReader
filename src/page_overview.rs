@@ -3,8 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Fullscreen page picker. The reader stays parked until a choice is confirmed.
-use crate::{display_name, icons, quick_preview, theme, tr, App, Slot};
+use crate::{display_name, file_info::ReaderHud, icons, quick_preview, theme, tr, App, Slot};
 use eframe::egui::{self, Key};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 
 const CARD_HEIGHT: f32 = 200.0;
 const GAP: f32 = 12.0;
@@ -16,6 +17,142 @@ pub(crate) struct PageOverview {
     columns: usize,
     offset: f32,
     menu_open: bool,
+    preview: Option<Preview>,
+}
+
+// Keep the reader's page, prefetch window, and continuous layout parked. For
+// misses, one background decoder serves all openings of the overview. Dropping
+// or replacing the preview cancels pending reads and invalidates late results.
+type PreviewResult = OnceLock<Option<egui::TextureHandle>>;
+
+struct PreviewJob {
+    source: crate::PageSource,
+    effects: crate::PageEffects,
+    ctx: egui::Context,
+    result: Weak<PreviewResult>,
+}
+
+#[derive(Default)]
+struct Preview {
+    result: Option<Arc<PreviewResult>>,
+    displayed: Option<egui::TextureHandle>,
+    hud: ReaderHud,
+}
+
+impl Preview {
+    fn request(
+        ctx: &egui::Context,
+        source: Result<crate::PageSource, String>,
+        effects: crate::PageEffects,
+    ) -> Arc<PreviewResult> {
+        static WORKER: OnceLock<mpsc::Sender<PreviewJob>> = OnceLock::new();
+        let jobs = WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PreviewJob>();
+            std::thread::spawn(move || {
+                let gate = crate::work_gate::Gate::default();
+                for job in rx {
+                    let wanted = || job.result.strong_count() != 0;
+                    if !wanted() {
+                        continue;
+                    }
+                    let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut page =
+                            crate::load_wanted_page(job.source, &gate, true, &wanted)?.ok()?;
+                        if !wanted() || !job.effects.apply(&mut page, &wanted) {
+                            return None;
+                        }
+                        let (image, _) = page.frames.into_iter().next()?;
+                        let max = job.ctx.input(|i| i.max_texture_side);
+                        image.size.iter().all(|&side| side <= max).then_some(image)
+                    }))
+                    .ok()
+                    .flatten();
+                    if let Some(result) = job.result.upgrade() {
+                        let _ = result.set(image.map(|image| {
+                            job.ctx.load_texture(
+                                "overview-preview",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        }));
+                        job.ctx.request_repaint();
+                    }
+                }
+            });
+            tx
+        });
+        let result = Arc::new(PreviewResult::new());
+        if !source.is_ok_and(|source| {
+            jobs.send(PreviewJob {
+                source,
+                effects,
+                ctx: ctx.clone(),
+                result: Arc::downgrade(&result),
+            })
+            .is_ok()
+        }) {
+            let _ = result.set(None);
+        }
+        result
+    }
+
+    fn show(&mut self, ctx: &egui::Context, app: &App, page: usize, total: usize) {
+        let ready = match app.cache.get(&page) {
+            Some(Slot::Ready(image)) => Some(image.frames.first().map(|frame| &frame.0)),
+            Some(Slot::Pending(_)) => None,
+            Some(Slot::Failed(_)) => Some(None),
+            None => self
+                .result
+                .get_or_insert_with(|| {
+                    let source = app
+                        .book
+                        .as_ref()
+                        .unwrap()
+                        .page_source(page, app.book_path.as_deref());
+                    Self::request(ctx, source, app.page_effects())
+                })
+                .get()
+                .map(Option::as_ref),
+        };
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        // Keep the previous image through rapid arrow presses. Do not label it
+        // with the new page number until the requested frame is actually ready.
+        if let Some(texture) = ready {
+            self.displayed = texture.cloned();
+        }
+        if let Some(texture) = &self.displayed {
+            let size = app.rotation.size(texture.size_vec2());
+            let scale = (screen.width() / size.x).min(screen.height() / size.y);
+            app.rotation.paint(
+                &painter,
+                texture.id(),
+                egui::Rect::from_center_size(screen.center(), size * scale),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            );
+        } else {
+            let message = if ready.is_none() {
+                "載入中…"
+            } else {
+                "無法預覽圖片"
+            };
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                tr(app.state.language, message),
+                egui::FontId::proportional(14.0),
+                theme::TEXT_SECONDARY,
+            );
+        }
+        self.hud.show(
+            ctx,
+            app.state.shows_file_info(),
+            ready.map(|_| (page, page)),
+            total,
+            false,
+            false,
+        );
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -84,7 +221,7 @@ impl App {
                 return true;
             }
             Action::Cancel => {}
-            Action::Jump(page) => self.seek_page(page),
+            Action::Jump(page) => self.jump_to_page(page),
             Action::Regroup(page) => self.regroup_from(page),
             Action::Reset => self.reset_grouping(),
         }
@@ -100,11 +237,17 @@ impl PageOverview {
         if self.menu_open {
             return Action::Stay;
         }
-        if input.events.iter().any(quick_preview::fresh_escape)
-            || (self.columns > 0 && fresh_key(input, Key::Tab))
-        {
+        if (self.columns > 0 || self.preview.is_some()) && fresh_key(input, Key::Tab) {
             return Action::Cancel;
         }
+        if input.events.iter().any(quick_preview::fresh_escape) {
+            return if self.preview.take().is_some() {
+                Action::Stay
+            } else {
+                Action::Cancel
+            };
+        }
+        let step = if self.preview.is_some() { 1 } else { columns };
         for event in &input.events {
             let egui::Event::Key {
                 pressed: true,
@@ -119,16 +262,28 @@ impl PageOverview {
             if !modifiers.is_none() {
                 continue;
             }
-            self.selected = match key {
+            let selected = match key {
                 Key::ArrowLeft => self.selected.saturating_sub(1),
                 Key::ArrowRight => (self.selected + 1).min(total - 1),
-                Key::ArrowUp => self.selected.saturating_sub(columns),
-                Key::ArrowDown => (self.selected + columns).min(total - 1),
+                Key::ArrowUp => self.selected.saturating_sub(step),
+                Key::ArrowDown => (self.selected + step).min(total - 1),
                 Key::Home => 0,
                 Key::End => total - 1,
                 Key::Enter if !repeat => return Action::Jump(self.selected),
+                Key::Space if !repeat => {
+                    if self.preview.take().is_none() {
+                        self.preview = Some(Preview::default());
+                    }
+                    return Action::Stay;
+                }
                 _ => continue,
             };
+            if selected != self.selected {
+                self.selected = selected;
+                if let Some(preview) = &mut self.preview {
+                    preview.result = None;
+                }
+            }
         }
         Action::Stay
     }
@@ -156,7 +311,15 @@ impl PageOverview {
         let width = ui.available_width() - ui.spacing().scroll.allocated_width();
         let columns = (((width + GAP) / 164.0) as usize).max(1);
         let previous = self.selected;
+        let was_preview = self.preview.is_some();
         let mut action = ui.input(|i| self.navigate(i, columns, total));
+        if let Some(preview) = &mut self.preview {
+            preview.show(ui.ctx(), app, self.selected, total);
+            return action;
+        }
+        if was_preview {
+            app.quick_preview.discard_scroll(ui.ctx(), true);
+        }
         ui.horizontal(|ui| {
             ui.heading(tr(lang, "頁面總覽"));
             ui.colored_label(
@@ -167,7 +330,7 @@ impl PageOverview {
                 if ui.available_width() > 560.0 {
                     ui.colored_label(
                         theme::TEXT_SECONDARY,
-                        tr(lang, "方向鍵選頁　Enter 跳轉　Tab / Esc 返回"),
+                        tr(lang, "方向鍵選頁　Space 預覽　Enter 跳轉　Tab / Esc 返回"),
                     );
                 }
                 if let Some(name) = path.and_then(|p| p.file_name()) {
@@ -180,9 +343,11 @@ impl PageOverview {
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = GAP;
         let scroll_id = egui::Id::new("page-overview");
-        if self.columns == 0 {
-            // Forget the previous opening's kinetic scroll and pending targets.
-            egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(scroll_id));
+        if self.columns == 0 || was_preview {
+            // Stop old scroll momentum on (re)entry without losing the grid's position.
+            let mut scroll_state = egui::scroll_area::State::default();
+            scroll_state.offset.y = self.offset;
+            scroll_state.store(ui.ctx(), ui.make_persistent_id(scroll_id));
         }
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(scroll_id)
@@ -191,7 +356,7 @@ impl PageOverview {
             columns,
             total,
             ui.available_height(),
-            self.selected != previous,
+            was_preview || self.selected != previous,
         ) {
             scroll = scroll.vertical_scroll_offset(y);
         }
@@ -382,6 +547,100 @@ mod tests {
             grid.navigate(&key(Key::Enter, false), 5, 12),
             Action::Jump(11)
         );
+    }
+
+    #[test]
+    fn preview_browses_single_pages_and_cancels_stale_jobs_without_jumping() {
+        let mut grid = PageOverview {
+            selected: 4,
+            columns: 5,
+            ..Default::default()
+        };
+        assert_eq!(grid.navigate(&key(Key::Space, false), 5, 12), Action::Stay);
+        let pending = Arc::new(PreviewResult::new());
+        let token = Arc::downgrade(&pending);
+        grid.preview.as_mut().unwrap().result = Some(pending);
+        assert_eq!(grid.navigate(&key(Key::Space, true), 5, 12), Action::Stay);
+        assert_eq!(token.strong_count(), 1);
+        assert_eq!(
+            grid.navigate(&key(Key::ArrowDown, false), 5, 12),
+            Action::Stay
+        );
+        assert_eq!(grid.selected, 5);
+        assert_eq!(token.strong_count(), 0);
+        assert_eq!(grid.navigate(&key(Key::Escape, false), 5, 12), Action::Stay);
+        assert!(grid.preview.is_none());
+        assert_eq!(grid.selected, 5);
+        assert_eq!(grid.navigate(&key(Key::Escape, true), 5, 12), Action::Stay);
+        assert_eq!(
+            grid.navigate(&key(Key::Escape, false), 5, 12),
+            Action::Cancel
+        );
+    }
+
+    #[test]
+    fn preview_space_returns_to_grid_and_enter_is_an_explicit_jump() {
+        let mut grid = PageOverview {
+            columns: 3,
+            ..Default::default()
+        };
+        for k in [Key::Space, Key::End, Key::ArrowRight, Key::Space] {
+            assert_eq!(grid.navigate(&key(k, false), 3, 22), Action::Stay);
+        }
+        assert!(grid.preview.is_none());
+        assert_eq!(grid.selected, 21);
+        assert_eq!(grid.reveal(3, 22, 400.0, true), Some(7.0 * PITCH - 200.0));
+        for k in [Key::Space, Key::ArrowLeft] {
+            assert_eq!(grid.navigate(&key(k, false), 3, 22), Action::Stay);
+        }
+        assert!(grid.preview.is_some());
+        assert_eq!(grid.navigate(&key(Key::Enter, true), 3, 22), Action::Stay);
+        assert_eq!(
+            grid.navigate(&key(Key::Enter, false), 3, 22),
+            Action::Jump(20)
+        );
+        assert_eq!(grid.navigate(&key(Key::Tab, false), 3, 22), Action::Cancel);
+    }
+
+    #[test]
+    fn uncached_preview_recovers_from_a_bad_page_and_obeys_texture_limits() {
+        use std::time::{Duration, Instant};
+        let ctx = egui::Context::default();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("page.png");
+        let request = || {
+            let result = Preview::request(
+                &ctx,
+                Ok(crate::PageSource::File {
+                    path: path.clone(),
+                    extracted: false,
+                }),
+                crate::PageEffects {
+                    trim_margins: false,
+                    tone: Default::default(),
+                    reduce_moire: false,
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(texture) = result.get() {
+                    return texture.as_ref().map(|t| t.size());
+                }
+                assert!(Instant::now() < deadline, "overview preview timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(request(), None);
+        image::RgbImage::new(3000, 1).save(&path).unwrap();
+        for (limit, expected) in [(2048, None), (4096, Some([3000, 1]))] {
+            let input = egui::RawInput {
+                max_texture_side: Some(limit),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |_| {});
+            assert_eq!(request(), expected);
+        }
     }
 
     #[test]
