@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Resampling {
     #[default]
     Linear,
@@ -177,30 +177,75 @@ impl Rotation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ResizeKey {
+    // A new decoded image (including a crop/tone change) has a new texture ID.
     source: egui::TextureId,
     size: [u32; 2],
     filter: Resampling,
 }
 
+pub(crate) struct ResizeRequest {
+    key: ResizeKey,
+    image: Arc<egui::ColorImage>,
+}
+
+impl ResizeRequest {
+    pub(crate) fn new(
+        source: egui::TextureId,
+        image: &Arc<egui::ColorImage>,
+        target: egui::Vec2,
+        filter: Resampling,
+    ) -> Option<Self> {
+        if filter == Resampling::Linear
+            || !target.is_finite()
+            || target.min_elem() <= 0.0
+            || target.max_elem() > crate::MAX_TEXTURE_SIDE as f32
+        {
+            return None;
+        }
+        let size = [
+            target.x.round().max(1.0) as u32,
+            target.y.round().max(1.0) as u32,
+        ];
+        (size.map(|n| n as usize) != image.size).then(|| Self {
+            key: ResizeKey {
+                source,
+                size,
+                filter,
+            },
+            image: image.clone(),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.key.size[0] as usize * self.key.size[1] as usize * 4
+    }
+}
+
+// Allow the current and next spreads even at the 4096² limit. Admit complete groups
+// within the remaining budget, independently of the original page cache.
+const MAX_RESAMPLED_BYTES: usize = 256 << 20;
+
 pub(crate) struct Resampler {
-    jobs: mpsc::Sender<(ResizeKey, Arc<egui::ColorImage>)>,
+    jobs: mpsc::Sender<ResizeRequest>,
     results: mpsc::Receiver<(ResizeKey, egui::ColorImage)>,
     busy: bool,
-    textures: HashMap<egui::TextureId, (ResizeKey, egui::TextureHandle)>,
+    textures: HashMap<ResizeKey, egui::TextureHandle>,
+    pages: Vec<usize>,
+    opened: bool,
+    preview: Option<Vec<ResizeKey>>,
+    displayed: Vec<ResizeKey>,
 }
 
 impl Resampler {
     pub(crate) fn new(ctx: egui::Context) -> Self {
-        let (jobs, work) = mpsc::channel::<(ResizeKey, Arc<egui::ColorImage>)>();
+        let (jobs, work) = mpsc::channel::<ResizeRequest>();
         let (ready, results) = mpsc::channel();
         std::thread::spawn(move || {
-            while let Ok((key, image)) = work.recv() {
-                if ready
-                    .send((key, resize(&image, key.size, key.filter)))
-                    .is_err()
-                {
+            while let Ok(ResizeRequest { key, image }) = work.recv() {
+                let resized = resize(&image, key.size, key.filter);
+                if ready.send((key, resized)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
@@ -211,65 +256,147 @@ impl Resampler {
             results,
             busy: false,
             textures: HashMap::new(),
+            pages: Vec::new(),
+            opened: false,
+            preview: None,
+            displayed: Vec::new(),
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.displayed.clear();
+        self.invalidate();
+    }
+
+    // Source settings changed. The previous spread remains visible only
+    // until replacement pixels are available, including across intervening seeks.
+    pub(crate) fn invalidate(&mut self) {
+        self.textures.retain(|key, _| self.displayed.contains(key));
+        self.pages.clear();
+        self.opened = false;
+        self.preview = None;
+        if self.results.try_recv().is_ok() {
+            self.busy = false;
+        }
+    }
+
+    fn schedule(
+        &mut self,
+        ctx: &egui::Context,
+        mut visible: Vec<ResizeRequest>,
+        neighbors: impl IntoIterator<Item = Vec<ResizeRequest>>,
+        hold_previous: bool,
+    ) {
+        let mut bytes = visible.iter().map(ResizeRequest::bytes).sum::<usize>();
+        if hold_previous {
+            bytes += self
+                .displayed
+                .iter()
+                .map(|key| key.size[0] as usize * key.size[1] as usize * 4)
+                .sum::<usize>();
+        }
+        for group in neighbors {
+            bytes += group.iter().map(ResizeRequest::bytes).sum::<usize>();
+            if bytes > MAX_RESAMPLED_BYTES {
+                break;
+            }
+            visible.extend(group);
+        }
+        let wanted = |key: &ResizeKey| visible.iter().any(|job| job.key == *key);
+        self.textures
+            .retain(|key, _| wanted(key) || (hold_previous && self.displayed.contains(key)));
+        if let Ok((key, image)) = self.results.try_recv() {
+            self.busy = false;
+            if wanted(&key) {
+                self.textures.insert(
+                    key,
+                    ctx.load_texture("resampled-page", image, egui::TextureOptions::LINEAR),
+                );
+            }
+        }
+        // Recompute priorities every frame. Only one job can be outstanding,
+        // so a jump or resize never waits for a queue of obsolete pages.
+        if !self.busy {
+            if let Some(job) = visible
+                .into_iter()
+                .find(|job| !self.textures.contains_key(&job.key))
+            {
+                self.busy = self.jobs.send(job).is_ok();
+            }
+        }
+    }
+
+    // Continuous tiles enter the viewport independently, with no spread boundary.
+    pub(crate) fn prepare_continuous(
+        &mut self,
+        ctx: &egui::Context,
+        visible: Vec<ResizeRequest>,
+        neighbors: Vec<ResizeRequest>,
+    ) {
+        self.displayed = visible.iter().map(|job| job.key).collect();
+        self.schedule(
+            ctx,
+            visible,
+            neighbors.into_iter().map(|job| vec![job]),
+            false,
+        );
+    }
+
+    // Called only for a fully decoded group. While the next group is decoding,
+    // keep painting the last committed textures, even if the originals were evicted.
     pub(crate) fn prepare(
         &mut self,
         ctx: &egui::Context,
-        filter: Resampling,
-        frames: &[(usize, egui::TextureHandle, Option<egui::Vec2>)],
-    ) {
-        let visible = |source| frames.iter().any(|(_, tex, _)| tex.id() == source);
-        self.textures
-            .retain(|id, (key, _)| filter == key.filter && visible(*id));
-        if let Ok((key, image)) = self.results.try_recv() {
-            self.busy = false;
-            if key.filter == filter && visible(key.source) {
-                let texture =
-                    ctx.load_texture("resampled-page", image, egui::TextureOptions::LINEAR);
-                self.textures.insert(key.source, (key, texture));
-            }
+        pages: &[usize],
+        visible: Vec<ResizeRequest>,
+        neighbors: impl IntoIterator<Item = Vec<ResizeRequest>>,
+    ) -> bool {
+        let keys: Vec<_> = visible.iter().map(|job| job.key).collect();
+        // A non-adjacent jump may land well outside the warm window. Keep
+        // the last committed spread until the destination is ready, even
+        // when another jump supersedes this one before the worker returns.
+        let jump = self.opened
+            && pages
+                .iter()
+                .all(|page| self.pages.iter().all(|prev| prev.abs_diff(*page) > 1));
+        let hold =
+            (jump || !self.opened) && keys.iter().any(|key| !self.textures.contains_key(key));
+        self.schedule(ctx, visible, neighbors, hold);
+        let ready = keys.iter().all(|key| self.textures.contains_key(key));
+        if hold && self.busy && !ready {
+            return false;
         }
+        if hold {
+            ctx.request_repaint(); // release the previous textures and fill the new window
+        }
+        if self.pages != pages {
+            // On a fast adjacent turn, commit to one quality for this visit.
+            // Finishing a job may warm the cache but cannot change a displayed page.
+            let turn = !pages.iter().any(|page| self.pages.contains(page));
+            self.preview = (self.opened && turn && !ready).then(|| keys.clone());
+            self.pages = pages.to_vec();
+        } else if self.preview.as_ref().is_some_and(|old| old != &keys) {
+            self.preview = None;
+        }
+        self.displayed.clear();
+        if self.preview.is_some() {
+            return true;
+        }
+        if ready {
+            self.displayed = keys;
+        }
+        // Cold open stays on the existing loading view. Explicit zoom or
+        // window changes can preview while a new size is being calculated.
+        self.opened |= ready || !self.busy;
+        self.opened
     }
 
-    pub(crate) fn texture(
-        &mut self,
-        original: &egui::TextureHandle,
-        image: &Arc<egui::ColorImage>,
-        target: egui::Vec2,
-        filter: Resampling,
-    ) -> egui::TextureId {
-        let source = original.id();
-        if filter == Resampling::Linear
-            || !target.is_finite()
-            || target.x > crate::MAX_TEXTURE_SIDE as f32
-            || target.y > crate::MAX_TEXTURE_SIDE as f32
-        {
-            return source;
-        }
-        let size = [
-            target.x.round().max(1.0) as u32,
-            target.y.round().max(1.0) as u32,
-        ];
-        if size.map(|n| n as usize) == image.size {
-            return source;
-        }
-        let key = ResizeKey {
-            source,
-            size,
-            filter,
-        };
-        if let Some((cached, texture)) = self.textures.get(&source) {
-            if *cached == key {
-                return texture.id();
-            }
-        }
-        // A linear preview remains visible while the single worker computes the latest target.
-        if !self.busy {
-            self.busy = self.jobs.send((key, image.clone())).is_ok();
-        }
-        source
+    pub(crate) fn texture(&self, source: egui::TextureId) -> egui::TextureId {
+        self.displayed
+            .iter()
+            .find(|key| key.source == source)
+            .and_then(|key| self.textures.get(key))
+            .map_or(source, egui::TextureHandle::id)
     }
 }
 
@@ -296,6 +423,157 @@ fn resize(source: &egui::ColorImage, size: [u32; 2], filter: Resampling) -> egui
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(n: u64) -> ResizeRequest {
+        let image = Arc::new(egui::ColorImage::new([16, 24], egui::Color32::WHITE));
+        ResizeRequest::new(
+            egui::TextureId::Managed(n + 1000),
+            &image,
+            egui::vec2(8.0, 12.0),
+            Resampling::Lanczos3,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preloads_complete_spreads_and_reuses_them_in_both_directions() {
+        let ctx = egui::Context::default();
+        let mut r = Resampler::new(ctx.clone());
+        let start = std::time::Instant::now();
+        loop {
+            let shown = r.prepare(
+                &ctx,
+                &[0, 1],
+                vec![request(0), request(1)],
+                [vec![request(2), request(3)]],
+            );
+            assert_eq!(shown, r.textures.len() >= 2);
+            assert_eq!(r.displayed.len(), if shown { 2 } else { 0 });
+            if r.textures.len() == 4 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for n in [2, 0, 2, 0] {
+            assert!(r.prepare(
+                &ctx,
+                &[n, n + 1],
+                vec![request(n as u64), request(n as u64 + 1)],
+                [vec![request(2 - n as u64), request(3 - n as u64)]]
+            ));
+            assert!(!r.busy);
+            for i in [n, n + 1] {
+                let source = request(i as u64).key.source;
+                assert_ne!(r.texture(source), source);
+            }
+        }
+        r.clear();
+        assert!(r.textures.is_empty() && r.displayed.is_empty());
+    }
+
+    #[test]
+    fn fast_turn_locks_both_previews_even_after_the_second_result_arrives() {
+        let ctx = egui::Context::default();
+        let mut r = Resampler::new(ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        r.results = rx;
+        r.busy = true;
+        assert!(r.prepare(&ctx, &[0], vec![], []));
+        for n in [1, 2] {
+            tx.send((
+                request(n).key,
+                egui::ColorImage::new([8, 12], egui::Color32::WHITE),
+            ))
+            .unwrap();
+            assert!(r.prepare(&ctx, &[1, 2], vec![request(1), request(2)], []));
+            assert!(r.displayed.is_empty());
+        }
+        assert_eq!(r.textures.len(), 2);
+        // A deliberate re-layout on the same page may now use the cached result.
+        assert!(r.prepare(&ctx, &[1], vec![request(1)], []));
+        assert_eq!(r.displayed.len(), 1);
+    }
+
+    #[test]
+    fn rapid_jumps_hold_committed_spread_and_discard_superseded_jobs() {
+        let ctx = egui::Context::default();
+        let mut r = Resampler::new(ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        let (jobs, work) = mpsc::channel();
+        r.jobs = jobs;
+        r.results = rx;
+        let image = || egui::ColorImage::new([8, 12], egui::Color32::WHITE);
+        let old = request(1).key;
+        r.textures
+            .insert(old, ctx.load_texture("old", image(), Default::default()));
+        assert!(r.prepare(&ctx, &[1], vec![request(1)], []));
+        let shown = r.texture(old.source);
+        assert_ne!(shown, old.source);
+        assert!(!r.prepare(&ctx, &[40], vec![request(40)], [vec![request(41)]]));
+        assert_eq!(r.texture(old.source), shown);
+        r.invalidate();
+        let job = work.try_recv().unwrap();
+        assert_eq!(job.key.source, request(40).key.source);
+        tx.send((job.key, image())).unwrap();
+        for expected in [70, 71] {
+            assert!(!r.prepare(
+                &ctx,
+                &[70, 71],
+                vec![request(70), request(71)],
+                [vec![request(72)]]
+            ));
+            assert!(!r.textures.contains_key(&job.key));
+            assert_eq!(r.texture(old.source), shown);
+            let next = work.try_recv().unwrap();
+            assert_eq!(next.key.source, request(expected).key.source);
+            tx.send((next.key, image())).unwrap();
+        }
+        assert!(r.prepare(&ctx, &[70, 71], vec![request(70), request(71)], []));
+        for n in [70, 71] {
+            let source = request(n).key.source;
+            assert_ne!(r.texture(source), source);
+        }
+        assert_eq!(r.texture(old.source), old.source);
+    }
+
+    #[test]
+    fn old_resize_results_cannot_override_a_new_target_or_filter() {
+        let ctx = egui::Context::default();
+        let mut r = Resampler::new(ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        r.results = rx;
+        for change_filter in [false, true] {
+            let mut old = request(1).key;
+            if change_filter {
+                old.filter = Resampling::Bicubic;
+            } else {
+                old.size = [10, 15];
+            }
+            tx.send((old, egui::ColorImage::new([8, 12], egui::Color32::BLACK)))
+                .unwrap();
+            assert!(!r.prepare(&ctx, &[1], vec![request(1)], []));
+            assert!(r.textures.is_empty());
+        }
+    }
+
+    #[test]
+    fn bypasses_linear_native_and_oversized_targets() {
+        let job = request(1);
+        for (size, filter) in [
+            (8., Resampling::Linear),
+            (16., Resampling::Bicubic),
+            (4097., Resampling::Lanczos3),
+        ] {
+            assert!(ResizeRequest::new(
+                job.key.source,
+                &job.image,
+                egui::vec2(size, size * 1.5),
+                filter
+            )
+            .is_none());
+        }
+    }
 
     #[test]
     fn rotate_swaps_dimensions_and_maps_the_magnifier_crop() {

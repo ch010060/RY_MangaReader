@@ -188,6 +188,25 @@ impl SpreadLayout {
         }
     }
 
+    // Expand only the edges that cut a spread. Unknown aspects are resolved
+    // by ordinary page decoding, so the window can grow on the next update.
+    pub(super) fn complete_window(
+        &self,
+        mut window: std::ops::Range<usize>,
+        count: usize,
+        cover: bool,
+        manual: &BTreeSet<usize>,
+    ) -> std::ops::Range<usize> {
+        window.end = window.end.min(count);
+        if !window.is_empty() {
+            window.start = self.pages(window.start, count, cover, manual)[0];
+            if let Some(&last) = self.pages(window.end - 1, count, cover, manual).last() {
+                window.end = window.end.max(last + 1);
+            }
+        }
+        window
+    }
+
     pub(crate) fn waiting_for(&self, page: usize) -> bool {
         self.waiting == Some(page)
     }
@@ -616,6 +635,22 @@ mod tests {
             layout.record(i, wide.contains(&i));
         }
         layout
+    }
+
+    #[test]
+    fn prefetch_completes_both_edges_without_crossing_an_unpaired_page() {
+        let manual = BTreeSet::new();
+        let view = layout(14, &[]);
+        // Visible 2+3, previous 0+1, five ahead 4..=8 plus its mate 9.
+        assert_eq!(view.complete_window(1..9, 14, false, &manual), 0..10);
+        assert_eq!(view.complete_window(2..10, 14, true, &manual), 1..11);
+        assert_eq!(view.complete_window(11..19, 14, false, &manual), 10..14);
+        assert_eq!(
+            view.complete_window(1..9, 14, false, &BTreeSet::from([9])),
+            0..9
+        );
+        let wide = layout(14, &[8]);
+        assert_eq!(wide.complete_window(1..9, 14, false, &manual), 0..9);
     }
 
     #[test]
